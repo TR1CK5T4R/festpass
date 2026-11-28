@@ -19,7 +19,7 @@ Back to the [project README](../../README.md) · See also the [backend README](.
 | Live availability and check-in counter | attendees, organizers | event page, dashboard | Done (Day 21) |
 | Virtual waiting room | attendees | `/queue/[slug]` | Done (Day 22) |
 | Analytics charts | owners, managers | `/dashboard/orgs/[orgId]/events/[eventId]` | Done (Day 25) |
-| Sponsor dashboard and booth-mode scanning | sponsors, volunteers | `/sponsor`, `/scan` | Planned (Day 26) |
+| Sponsor dashboard and booth-mode scanning | sponsors, volunteers | `/sponsor`, `/sponsor/[sponsorId]`, `/scan` | Done (Day 26) |
 | AI copilot chat | organizers | dashboard | Planned (Day 27) |
 
 Only rows marked **Done** exist in the code. Everything else describes the design and is filled in as it is built.
@@ -156,6 +156,19 @@ Route groups (folders in parentheses) organise pages without appearing in URLs: 
   - Horizontal bars for who came in, with a selector for college, branch, year or tier.
 - **Details:** bars are capped at 24 px with 4 px rounded ends and hairline gridlines, and animation is off. Tooltips put the value first. Each card has a "Show as a table" view, so no number needs a mouse. When the entries span more than one day, the time axis adds the date.
 
+## Sponsors (Day 26)
+
+- **Organizer** (`components/events/sponsor-manager.tsx`, on the event page for `event:update`): add sponsors with a tier, booths per sponsor, and sponsor users by the email of an existing account; remove a user.
+- **Booth mode** (`components/scan/booth-view.tsx`): `/scan` setup gains "Scan for: entry gate / a sponsor booth", and the booth list comes from `GET /events/:id/booths`. The saved setting (`SavedGate.booth`) reopens booth mode after a reload.
+  - Each scan posts to `/booths/:id/scans` with a fresh `clientScanId`. Booth mode is online only: a visit decides nothing, so there is nothing to check offline.
+  - The result shows "Visit recorded" with the tier, never the attendee's name, plus a count of visits on this phone.
+- **Sponsor portal** (`app/(app)/(buyer)/sponsor/`): `/sponsor` lists the account's sponsorships, and `/sponsor/[sponsorId]` shows `components/sponsors/sponsor-dashboard.tsx`.
+  - Four stat tiles.
+  - An HTML heatmap of visits per booth per hour, in India time. Cells use one brand-blue ramp, light to dark, with the count written in each cell; empty hours stay the surface colour. Over one day every hour is shown, and over several days only hours with visits.
+  - Branch and year bars, where "Other" collects groups under 3, and a table view per booth.
+  - The buyer header shows "Sponsor portal" only when `GET /sponsors/mine` returns something.
+
+## Rendering strategy
 ## Rendering strategy
 
 | Page | Rendering | Why |
@@ -232,6 +245,7 @@ The API must list the web app's origin in `WEB_ORIGINS` for CORS.
 - **Day 15:** booking and checkout: **Book** link on public pages, `(buyer)` route group with a login guard and `?next=` return, `/book/[slug]` with a per-attempt Idempotency-Key in `sessionStorage`, `/checkout/[orderId]` with countdown, Razorpay Checkout (test mode) and confirmation polling; the API client can send extra headers.
 - **Day 18:** My Tickets page (`/tickets`) with browser-drawn QR codes and a Download PDF button that fetches a fresh pre-signed link; links to it from checkout and the booking header.
 - **Day 20:** scanner PWA at `/scan`: gate setup, camera scanning with `@zxing/browser` and a paste fallback, online check-in with an offline fallback (signature, event, version and on-this-phone checks; IndexedDB queue via `idb`), ticket list download, sync with a "Needs a look" list, web app manifest and hand-written service worker; the API client tells "unreachable" from "logged out"; Scanner link in the dashboard.
+- **Day 26:** sponsor management on the event page, booth mode in `/scan`, and the sponsor portal at `/sponsor` with a heatmap and breakdowns (aggregates only).
 - **Day 25:** analytics on the organizer's event page: four Recharts charts with stat tiles and table views, for owners and managers.
 - **Day 22:** waiting room at `/queue/[slug]`: place in line, estimated wait, automatic redirect and a place that survives a reload; the book page sends the admission token and redirects when it has none; `onQueueAdmitted` on `useEventSocket`.
 - **Day 21:** live updates: `useEventSocket`, tier cards on `/e/[slug]` that update live (moved into the `LiveTiers` client component), a check-in counter and scan feed on the organizer's event page, `api.accessToken()` for the WebSocket handshake.

@@ -9,7 +9,11 @@
 ![Organizer dashboard: a club's events with status and sold / capacity](.github/screenshots/organizer-events.png)
 
 <details>
-<summary>More screenshots: analytics, public event page, checkout, my tickets, event editor, team, job queues</summary>
+<summary>More screenshots: sponsor dashboard, booth mode, analytics, public event page, checkout, my tickets, event editor, team, job queues</summary>
+
+![Sponsor dashboard: visitors, share of attendance, repeat visitors, an hourly heatmap per booth, and branch and year breakdowns](.github/screenshots/sponsor-dashboard.png)
+
+![Scanner in booth mode: a visit recorded at a sponsor's booth, showing only the ticket tier](.github/screenshots/scanner-booth.png)
 
 ![Event analytics: tickets per day, tier fill, entries at the gate in 15-minute buckets, and who came in by college](.github/screenshots/analytics.png)
 
@@ -59,7 +63,7 @@ As Sponsorship Coordinator at MAIT's Alumni Cell, I watched fest registrations r
 | Live availability and check-in dashboards | Done (Day 21): tiers update live on event pages, and organizers get a live counter and scan feed |
 | Virtual waiting room for flash sales | Done (Day 22): a fair line with a live position, admission at the organizer's rate, and signed tokens required to book |
 | Caching and load-tested performance | Done: cached public reads, compression and measured indexes (Day 23); k6 flash-sale and browse load tests with zero oversells (Day 24), see [Load test results](#load-test-results) |
-| Organizer analytics, sponsor booth analytics and reports | Organizer analytics done (Day 25): sales per day and per tier from Postgres, entries over time and who came from MongoDB, charted on the event page. Sponsor analytics and reports planned (Day 26) |
+| Organizer analytics, sponsor booth analytics and reports | Done: organizer analytics on the event page (Day 25); booth-mode scanning, a sponsor portal with aggregates only, and an emailed PDF report when the event closes (Day 26) |
 | AI organizer copilot with permission-scoped tools | Planned (Day 27) |
 | Security hardening, observability and CI | Planned (Day 28) |
 | Live deployment | Planned (Day 29) |
@@ -100,7 +104,7 @@ One ticket's journey, end to end. The last column shows what works today; everyt
 | 5. Pay | The attendee pays through Razorpay (test mode). Only the signed webhook marks the order paid, never the browser. | Webhooks can arrive twice, late or out of order, so every step is idempotent. Unpaid holds expire and return their tickets automatically. | Done (Days 15–16); tested with signed simulated webhooks until test keys are set |
 | 6. Ticket | A background worker issues tickets with Ed25519-signed QR codes, builds a PDF and emails it. | Signed QR codes can't be forged, and a phone can verify them without internet. | Done (Days 17–18) |
 | 7. Enter | A volunteer scans the QR at the gate. The ticket is accepted exactly once, even if two phones scan it at the same moment, and the scanner keeps working offline. | One guarded `UPDATE ... WHERE checked_in_at IS NULL` decides entry; offline scans sync later and conflicts are flagged. | API done (Day 19); scanner app planned (Day 20) |
-| 8. Measure | Booth scans feed sponsor dashboards (totals only, never names), organizers get live and post-event analytics, and an AI copilot answers questions using permission-checked tools. | Scan events are stored with the fields analytics needs, so dashboards are single aggregation queries. | Planned (Days 21–27) |
+| 8. Measure | Booth scans feed sponsor dashboards (totals only, never names), organizers get live and post-event analytics, and an AI copilot answers questions using permission-checked tools. | Scan events are stored with the fields analytics needs, so dashboards are single aggregation queries. | Analytics and sponsor dashboards done (Days 25–26); copilot planned (Days 21–27) |
 
 ## Project structure
 
@@ -608,9 +612,69 @@ The index cuts the buckets read by about 9 times, but at this size the time is t
 
 **Limits:** numbers can be up to 30 s old, and there is no date-range filter yet.
 
+### Sponsor analytics and privacy (Day 26)
+
+**Problem:** sponsors pay for footfall and want proof. But the people walking past a booth are students who bought a ticket to a fest, not leads for a company. A sponsor who could see names, emails or a list of visitors would be getting personal data nobody agreed to hand over.
+
+**Approach:**
+- **Booth scans** (`POST /booths/:boothId/scans`, `apps/api/src/modules/sponsors/service.ts`):
+  - Run by the club's volunteers (`checkin:scan`).
+  - The QR is verified like at the gate, and the ticket must already have been checked in at the gate (`409 NOT_CHECKED_IN` otherwise), so a forged or shared code can't pad the numbers.
+  - The only effect is a `BOOTH` scan event in MongoDB, written before answering. Postgres doesn't change.
+  - A re-sent scan with the same `clientScanId` counts once.
+  - The booth phone shows the tier, never the attendee's name.
+- **Scoped on the server:**
+  - A sponsor user only gets answers for sponsors they belong to (`sponsor_members`). Anything else is `404`, as if it didn't exist.
+  - The booth IDs in the query come from the sponsor's own row, never from the request, so one sponsor can't ask about another's booths.
+- **Aggregates only** (`sponsorPipeline()` in `packages/mongo/src/sponsor-analytics.ts`):
+  - **One query:** a `$match` takes the event's accepted gate entries and this sponsor's accepted booth visits, then a `$facet` computes everything at once.
+  - **What's in it:** unique and repeat visitors, visits per booth, an hourly heatmap in India time, branch and year breakdowns, and attendance.
+  - **What's left out:** ticket IDs are grouped on but never returned, and no name or email is ever read.
+  - **Small groups:** any branch or year with fewer than 3 visitors is folded into "Other" inside the database, so a breakdown can't single out the one ECE student from 2025.
+- **Post-event report** (`sendSponsorReport()` in `apps/worker/src/processors.ts`):
+  - Closing an event queues one `send-sponsor-report` job per sponsor (`jobId = sponsor-report-{sponsorId}`).
+  - The worker builds a one-page PDF of the same numbers (`buildSponsorReportPdf()`) and emails it as an attachment through the `sponsor-report` SendGrid template.
+  - Each recipient is claimed in `sponsor_report_log` before the send and marked after, so retries and overlapping runs send once per person.
+
+The unique and repeat counts come from grouping twice: first by ticket (one row per person, with their number of visits), then over those rows:
+
+```js
+{ $match: { 'meta.type': 'BOOTH' } },
+{ $group: { _id: '$ticketId', visits: { $sum: 1 } } },
+{ $group: { _id: null,
+            uniqueVisitors: { $sum: 1 },
+            repeatVisitors: { $sum: { $cond: [{ $gt: ['$visits', 1] }, 1, 0] } },
+            visits: { $sum: '$visits' } } }
+```
+
+**Limits:**
+- "Repeat" means more than one visit to any of the sponsor's booths, including visits to two different booths.
+- Visits are counted per scan, so a volunteer scanning someone twice by mistake counts twice. The camera ignores the same code for 3 s.
+- Booth mode needs the network.
+- If Redis is down when an event closes, its reports aren't queued; that's logged, and there's no automatic retry yet.
+
+**Alternatives:** giving sponsors a list of visitors with an opt-in (consent flows are their own project, and the brief is footfall, not leads); computing the dashboard in Node from raw scans (personal fields would leave the database, and it's slower); sending the report from the "close event" request (a PDF and an email provider call would hold up the organizer, and a failure would have nowhere to retry).
+
+**Tested by:**
+- `apps/api/test/sponsors.test.ts`:
+  - **Organizer:** sets up sponsors, booths and users; duplicates and unknown emails are refused; scanners get `403`.
+  - **Booth scans:** a visit is recorded only after the gate, Postgres stays unchanged, and forged, other-event and re-sent scans are handled.
+  - **Isolation:** a sponsor can't read another sponsor's analytics.
+  - **Exact numbers from a fixture:** 6 visitors, 1 repeat, 8 visits, 75% of 8 attendees, per-booth and per-hour counts in India time, and small groups folded.
+  - **Privacy:** the response contains no names, emails or ticket IDs.
+  - **Closing:** an event queues one job per sponsor.
+- `apps/worker/test/sponsor-report.test.ts`:
+  - Report numbers match a fixture: 4 visitors, 1 repeat, 5 visits, 80%.
+  - The attachment is a PDF.
+  - Running again or twice at once sends nothing more, and a failed send is retried only for whoever missed it.
+  - Nothing is sent before the event closes.
+- **Live:**
+  1. The seeded attendee booked a ticket, the payment webhook was simulated, and they were checked in at the gate.
+  2. In the scanner's booth mode they were scanned at "Main stall": the dashboard went from 86 to 87 visitors and 102 to 103 visits.
+  3. On a separate event, closing it produced the report email and PDF 526 ms later.
+
 **Planned:**
 
-- Sponsor analytics and privacy (Day 26)
 - AI copilot safety (Day 27)
 
 ## Roles and permissions
@@ -653,6 +717,7 @@ erDiagram
   sponsors ||--o{ sponsor_members : has
   users ||--o{ sponsor_members : "belongs to"
   sponsors ||--o{ booths : runs
+  sponsors ||--o{ sponsor_report_log : "report sent to"
 
   ticket_tiers {
     uuid id PK
@@ -720,16 +785,17 @@ Check it: open http://localhost:3000 to see the published seed events, open one 
 
 #### Email setup
 
-The worker sends three emails, each at most once per order (`email_log`), through an `EmailProvider`:
+The worker sends four emails through an `EmailProvider`: three about orders, each at most once per order (`email_log`), and the sponsor report, at most once per sponsor user (`sponsor_report_log`):
 
 - **Development (default):** `EMAIL_PROVIDER=console`. Nothing is sent; each email is logged and written as an HTML file (with its QR images) to `.email-previews/` in the repo root, which is git-ignored. Open the file to see it.
-- **SendGrid:** set `EMAIL_PROVIDER=sendgrid`, `SENDGRID_API_KEY`, a verified `EMAIL_FROM`, and create three **dynamic templates** in SendGrid (Email API → Dynamic Templates), putting their IDs in the env vars below. The worker sends only the template ID and these fields (Handlebars, e.g. `{{eventTitle}}`, `{{#each tickets}}`):
+- **SendGrid:** set `EMAIL_PROVIDER=sendgrid`, `SENDGRID_API_KEY`, a verified `EMAIL_FROM`, and create four **dynamic templates** in SendGrid (Email API → Dynamic Templates), putting their IDs in the env vars below. The worker sends only the template ID and these fields (Handlebars, e.g. `{{eventTitle}}`, `{{#each tickets}}`):
 
 | Template (env var) | Sent when | Fields |
 |---|---|---|
 | Ticket confirmation (`SENDGRID_TEMPLATE_TICKET_CONFIRMATION`) | Tickets are issued for a paid order | `name`, `eventTitle`, `eventDate` (IST), `venue`, `tickets[]` with `code`, `tier`, `qrCid` (show the QR with `<img src="cid:{{qrCid}}">`), `downloadUrl` (the PDF, valid 24 h), `downloadExpiresAt`, `ticketsUrl` |
 | Order expired (`SENDGRID_TEMPLATE_ORDER_EXPIRED`) | A hold ran out unpaid (not if a late payment re-reserved it) | `name`, `eventTitle`, `bookAgainUrl` |
 | Refund issued (`SENDGRID_TEMPLATE_REFUND_ISSUED`) | The refund job has returned a payment | `name`, `eventTitle`, `amount` (e.g. `₹598.00`), `reason` |
+| Sponsor report (`SENDGRID_TEMPLATE_SPONSOR_REPORT`) | The sponsor's event has closed (sent to each sponsor user) | `name`, `sponsorName`, `eventTitle`, `eventDate`, `uniqueVisitors`, `repeatVisitors`, `visits`, `attendance`, `shareOfAttendance` (e.g. `49%`); the PDF report is attached |
 
 #### Testing webhooks locally
 
@@ -797,7 +863,7 @@ The gate app for volunteers, at `/scan`. It needs a club role with `checkin:scan
 | `EMAIL_PROVIDER` | worker | `console` (default: nothing is sent; each email is logged and saved as HTML in `.email-previews/`) or `sendgrid` |
 | `EMAIL_FROM` | worker | Sender, e.g. `FestPass <tickets@festpass.dev>`; with SendGrid it must be a verified sender |
 | `SENDGRID_API_KEY` | worker | SendGrid API key (`SG.…`), required when `EMAIL_PROVIDER=sendgrid`; never logged |
-| `SENDGRID_TEMPLATE_TICKET_CONFIRMATION`, `SENDGRID_TEMPLATE_ORDER_EXPIRED`, `SENDGRID_TEMPLATE_REFUND_ISSUED` | worker | Dynamic template IDs (`d-…`), required with SendGrid; fields under [Email setup](#email-setup) |
+| `SENDGRID_TEMPLATE_TICKET_CONFIRMATION`, `SENDGRID_TEMPLATE_ORDER_EXPIRED`, `SENDGRID_TEMPLATE_REFUND_ISSUED`, `SENDGRID_TEMPLATE_SPONSOR_REPORT` | worker | Dynamic template IDs (`d-…`), required with SendGrid; fields under [Email setup](#email-setup) |
 | `PUBLIC_WEB_URL` | worker | The web app's address, for links inside emails (default `http://localhost:3000`) |
 | `ADMIN_EMAILS` | api | Comma-separated emails allowed to open the job dashboard (Bull Board) at `/admin/queues`. Empty means nobody. Local `.env` lists the seed organizer |
 | `S3_PORT` | docker compose | Host port for the local SeaweedFS S3 API (default 9000) |
@@ -874,6 +940,15 @@ The gate app for volunteers, at `/scan`. It needs a club role with `checkin:scan
 | GET | `/api/v1/orgs/:orgId/events/:eventId` | `org:read` | `200 { event }` with its tiers (`soldCount`, `available`) |
 | GET | `/api/v1/orgs/:orgId/events/:eventId/analytics/sales` | `analytics:read` | `200 { sales: { tiers: [{ tierId, name, capacity, paid, held, revenuePaise }], days: [{ day, tickets, revenuePaise }], totals } }`. Days are India-time calendar days, from the first paid order to the last, quiet days included. Cached 30 s; `404` for another club's event |
 | GET | `/api/v1/orgs/:orgId/events/:eventId/analytics/checkins?bucket=15` | `analytics:read` | `bucket` is `5` or `15` (default). `200 { checkins: { bucketMinutes, timeline: [{ at, count }], peak: { at, count, perMinute } \| null, results: [{ value, count }], breakdown: { college, branch, graduationYear, tier }, totals: { entered } } }`, from accepted gate scans. Cached 30 s |
+| GET | `/api/v1/orgs/:orgId/events/:eventId/sponsors` | `event:update` | `200 { sponsors: [{ id, name, tier, booths: [{ id, name }], members: [{ userId, name, email }] }] }` |
+| POST | `/api/v1/orgs/:orgId/events/:eventId/sponsors` | `event:update` | Body `{ name, tier: TITLE \| GOLD \| SILVER }`. `201 { sponsor }`; `409 SPONSOR_NAME_TAKEN` |
+| POST | `/api/v1/orgs/:orgId/events/:eventId/sponsors/:sponsorId/booths` | `event:update` | Body `{ name }`. `201 { booth }`; `409 BOOTH_NAME_TAKEN` |
+| POST | `/api/v1/orgs/:orgId/events/:eventId/sponsors/:sponsorId/members` | `event:update` | Body `{ email }` of an existing account, who can then see this sponsor's dashboard. `201 { sponsor }`; `404` if no account; `409 ALREADY_MEMBER` |
+| DELETE | `/api/v1/orgs/:orgId/events/:eventId/sponsors/:sponsorId/members/:userId` | `event:update` | `204` |
+| GET | `/api/v1/events/:eventId/booths` | `checkin:scan` | `200 { booths: [{ id, name, sponsorName }] }`, for the scanner's booth mode |
+| POST | `/api/v1/booths/:boothId/scans` | `checkin:scan` in the booth's event club | Body `{ qr, deviceId, clientScanId? }`. Records a booth visit: `201 { visit: { boothId, tierName, at } }` (no attendee name). `400 INVALID_QR`, `409 WRONG_EVENT`, `QR_REVOKED`, `NOT_CHECKED_IN` (not through the gate yet), `EVENT_NOT_OPEN`; `404` for strangers. A repeat of the same `clientScanId` answers the same and counts once |
+| GET | `/api/v1/sponsors/mine` | Bearer | `200 { sponsorships: [{ sponsorId, name, tier, event, booths }] }`: the sponsors this account belongs to |
+| GET | `/api/v1/sponsors/:sponsorId/analytics` | Bearer, a user of this sponsor | `200 { analytics: { sponsor, event, minGroupSize, totals: { uniqueVisitors, repeatVisitors, visits, attendance, shareOfAttendance }, booths, heatmap, breakdown: { branch, graduationYear } } }`, counts only. `404` for anyone who isn't one of the sponsor's users. Cached 30 s |
 | PATCH | `/api/v1/orgs/:orgId/events/:eventId` | `event:update` | Partial update; dates re-checked together, tier sale windows must still fit. The slug never changes. `bannerKey` (from presign) is saved only after `HeadObject` confirms the object exists, is JPEG/PNG/WebP and at most 2 MB, else `400` on `bannerKey`; `null` removes the banner. `409 EVENT_CLOSED` once closed |
 | POST | `/api/v1/uploads/presign` | Bearer, `event:update` on the event's org | Body `{ eventId, contentType: image/jpeg \| image/png \| image/webp }`. `201 { upload: { url, fields, key, maxBytes, expiresAt } }`: POST a multipart form to `url` with every `fields` entry, then the file as `file`, within 5 minutes. `400` for another type, `404` for non-members (same as a missing event), `403` for scanners |
 | POST | `/api/v1/orgs/:orgId/events/:eventId/publish` | `event:publish` | DRAFT → PUBLISHED. `409 NO_TIERS` without tiers, `409 EVENT_IN_PAST` if it already started, `409 INVALID_TRANSITION` otherwise |
@@ -927,6 +1002,7 @@ Run `pnpm test`. The `packages/db` tests need Postgres running, because constrai
 - `apps/api/test/checkins.test.ts` and `apps/worker/test/scan-events.test.ts`: see [Exactly-once entry](#exactly-once-entry-day-19).
 - `apps/web/src/lib/scan/offline.test.ts`: see [Offline scanning and its limits](#offline-scanning-and-its-limits-day-20).
 - `packages/db/test/verify-inventory.test.ts`: the load-test check (`findInventoryProblems()`) passes on consistent data and fails when `sold_count` disagrees with the orders or orders hold more than the capacity. `packages/db/test/booking.test.ts`: a price edit committed while a booking waits for the tier books at the new price (removing the price condition from the `UPDATE` makes it fail). `apps/api/test/orders.test.ts`: with `BOOKING_GATE=off`, 6 buyers for 3 tickets get 3 bookings and 3 refusals, all decided in Postgres.
+- `apps/api/test/sponsors.test.ts` and `apps/worker/test/sponsor-report.test.ts`: see [Sponsor analytics and privacy](#sponsor-analytics-and-privacy-day-26).
 - `apps/api/test/analytics.test.ts` (test database and `festpass_test` in MongoDB): both pipelines against hand-built fixtures with exact expected numbers. See [Analytics](#analytics-day-25).
 - `apps/api/test/cache.test.ts` (real Redis and test database): a change made behind the API isn't seen while cached, and an update, tier change, publish or close through the API shows on the next read; tickets left come from `inv:*` and fall back to Postgres; Redis failing still answers from Postgres; a 404 isn't cached; 50 requests missing one key run one load; a load that started before an invalidation is never served afterwards; hits and misses have the same shape; `Cache-Control`, `304` and gzip. Breaking each guard by hand (no invalidation, no cache read, no shared load, no generation, no live stock) made these tests fail. `packages/db/test/constraints.test.ts` also checks that a ticket can't name another event than its order's.
 - `apps/api/test/waiting-room.test.ts` and `apps/worker/test/waiting-room.test.ts` (real Redis and test database), plus `apps/web/src/lib/waiting-room.test.ts` (wait text, check interval): see [Virtual waiting room](#virtual-waiting-room-day-22).
@@ -1160,7 +1236,7 @@ The project is built in 30 daily slices. Each day ships working, tested code and
 - [x] Day 23 (Sat 21 Nov): Caching and query performance
 - [x] Day 24 (Sun 22 Nov): Load testing with k6
 - [x] Day 25 (Mon 23 Nov): Analytics pipelines and dashboards
-- [ ] Day 26 (Tue 24 Nov): Sponsor portal, booth scans and reports
+- [x] Day 26 (Tue 24 Nov): Sponsor portal, booth scans and reports
 - [ ] Day 27 (Wed 25 Nov): AI organizer copilot
 - [ ] Day 28 (Thu 26 Nov): Security, observability and CI
 - [ ] Day 29 (Fri 27 Nov): Deploy
@@ -1437,6 +1513,16 @@ The project is built in 30 daily slices. Each day ships working, tested code and
 **Key decision:** one `$facet` aggregation over scans that already carry the attendee's details, rather than joining scans to Postgres users, so the whole dashboard is one query in one database.
 **Verify:** `pnpm test`; then `pnpm db:seed`, `pnpm demo:analytics` and `pnpm dev`, and open the seeded event in the organizer dashboard.
 **Next:** Day 26 builds the sponsor portal: booth scans, sponsor analytics and reports.
+
+### Day 26: Sponsor portal, booth scans and reports (2026-11-24)
+**Built:**
+- Organizer management of sponsors, booths and sponsor users; `POST /booths/:boothId/scans`, which needs a gate check-in, records a BOOTH scan event and changes nothing in Postgres; booth mode in the scanner PWA.
+- A sponsor portal (`/sponsor`): unique and repeat visitors, visits per booth, an hourly heatmap, branch and year breakdowns and share of attendance, from one `$facet` pipeline. Aggregates only, with groups under 3 folded into "Other".
+- When an event closes, a worker job emails each sponsor user a PDF report through the `sponsor-report` template, once per user (`sponsor_report_log`).
+
+**Key decision:** sponsors get counts computed in the database, never visitor records, and the booth list for every query comes from the sponsor's own membership on the server, not from the request.
+**Verify:** `pnpm test`; then `pnpm db:seed`, `pnpm demo:analytics`, `pnpm dev`, scan a checked-in ticket in `/scan` booth mode, and log in as `sponsor@festpass.dev` at `/sponsor`.
+**Next:** Day 27 builds the AI organizer copilot with typed, permission-scoped tools.
 
 <!-- BUILD-LOG:END -->
 

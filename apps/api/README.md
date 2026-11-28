@@ -34,7 +34,7 @@ Back to the [project README](../../README.md) · See also the [frontend README](
 | Caching and query performance | `apps/api`, `packages/db` | Done (Day 23) |
 | Load tests | `apps/api`, `packages/db`, `infra/k6` | Done (Day 24) |
 | Organizer analytics | `apps/api`, `packages/db`, `packages/mongo` | Done (Day 25) |
-| Sponsor reports | all | Planned (Day 26) |
+| Sponsors, booth scans and reports | `apps/api`, `apps/worker`, `packages/db`, `packages/mongo` | Done (Day 26) |
 | AI copilot with typed tools | `apps/api` | Planned (Day 27) |
 | Security pass, metrics, Dockerfiles, CI | all | Planned (Day 28) |
 
@@ -92,6 +92,7 @@ apps/api/
   src/sockets/availability.ts       announceChange(), the throttle, the shared read of current numbers
   src/modules/queue/                routes (POST /events/:eventId/queue/join, GET /queue/status), controller, service (sale checks, status)
   src/modules/analytics/            routes (GET /orgs/:orgId/events/:eventId/analytics/sales, /checkins), controller, service (org check, 30 s cache), repository
+  src/modules/sponsors/             organizer routes (sponsors, booths, sponsor users), GET /events/:id/booths, POST /booths/:id/scans, GET /sponsors/mine, /sponsors/:id/analytics
   src/modules/checkins/             routes (GET /events/:eventId/checkins/manifest, /summary, POST /checkins, /batch), controller, service (verify, decide, persist the scan)
   src/modules/tickets/              routes (GET /me/tickets, GET /tickets/:id, POST /tickets/:id/reissue, GET /orders/:id/tickets-pdf), service (QR signed on read, owner checks, PDF link), repository
   src/modules/webhooks/             routes (express.raw, mounted before express.json), signature (HMAC + timingSafeEqual), service (verify, record, enqueue), repository
@@ -137,6 +138,7 @@ packages/db/
   src/payments.ts        @festpass/db/payments: recordCapturedPayment() (insert once, lock, transition, re-reserve or refund_pending),
                          markPaymentRefunded(), findPayment(), findPendingRefunds()
   src/order-state.ts     @festpass/db/order-state: ORDER_TRANSITIONS, canTransition(), guarded transition()
+  src/sponsors.ts        @festpass/db/sponsors: findSponsorForReport(), claim/mark/release in sponsor_report_log (5-minute lease)
   src/analytics.ts       @festpass/db/analytics: tierSales(), salesByDay() (date_trunc in India time, generate_series)
   src/inventory.ts       @festpass/db/inventory: reconcileInventory(store) sets inv:{tierId} from Postgres and reports drift
   src/booking.ts         @festpass/db/booking: reserveTickets() (the raw-SQL booking transaction), findStoredAnswer(),
@@ -165,6 +167,7 @@ packages/shared/
 packages/mongo/
   src/index.ts           connectMongo() (also creates the time-series collection), pingMongo(), disconnectMongo()
   src/scan-event.ts      ScanEvent model on a time-series collection, the { meta.eventId, ts } index, recordScanEvent()
+  src/sponsor-analytics.ts sponsorPipeline() ($match gate + this sponsor's booths, $facet: attendance, visitors, booths, heatmap, folded breakdowns) and sponsorAnalytics()
   src/analytics.ts       checkinPipeline() ($match, $facet, $dateTrunc, $sortArray) and checkinAnalytics()
 ```
 
@@ -234,7 +237,24 @@ packages/mongo/
 - **Sales:** `tierSales()` sums order items per tier with `FILTER (WHERE status ...)`: paid is `PAID`/`TICKETED`, held is `PENDING`, and revenue is quantity times the price paid. `salesByDay()` groups paid orders by `date_trunc('day', created_at AT TIME ZONE 'Asia/Kolkata')` and fills quiet days with `generate_series`. Revenue comes back as `bigint` and is turned into a number. Both take the client as an argument, so `pnpm perf:explain` measures the same SQL.
 - **Check-ins:** `checkinPipeline()` does the gate scans' `$match`, then `$facet` (`$dateTrunc` timeline, results, top-10 college and branch, year, tier, entered count), then `$project` with `$sortArray` for the peak. `checkinAnalytics()` runs it and turns dates into ISO strings. The `{ 'meta.eventId': 1, ts: 1 }` index is declared on the schema and built by `ScanEvent.init()`.
 
-### Load tests (`infra/k6/`, `scripts/loadtest-*`, `packages/db/scripts/verify-inventory.ts`)
+### Sponsors (`src/modules/sponsors/`, `packages/mongo/src/sponsor-analytics.ts`, worker `sendSponsorReport`)
+
+- **Organizer routes:** `requireOrgPermission('event:update')`. Every call also checks that the event is in the org and the sponsor is in the event (`404` otherwise). Duplicate names hit unique indexes and come back as `409`.
+- **Booth scans:** the booth is loaded with its event's org and status, and membership must have `checkin:scan` (no member: `404`; wrong role: `403`; event not `PUBLISHED`: `409`). Then the scan:
+  1. Returns the remembered answer for a seen `clientScanId` (Redis, 1 hour).
+  2. Verifies the QR, then checks the ticket's event and `qr_version`, then requires `checked_in_at` (`NOT_CHECKED_IN`).
+  3. Writes the `BOOTH` scan event with `persistScan()`, awaited, which queues a retry if MongoDB fails. Refusals are recorded too. Postgres is never written.
+- **Portal:** `findSponsorForMember()` only returns the sponsor if the user is in `sponsor_members`. `sponsorAnalytics()` takes the booth IDs from that row and is cached 30 s.
+- **Report:** `closeEvent()` calls `queueSponsorReports()` after the commit, adding one job per sponsor on the `reports` queue with `jobId = sponsor-report-{sponsorId}` (1 s limit; logged if Redis is down). The worker's `sendSponsorReport()`:
+  1. Skips unless the event is `CLOSED`.
+  2. Claims each sponsor user in `sponsor_report_log`.
+  3. Builds the numbers and the PDF once.
+  4. Sends to each claimed user, marking each as sent.
+  5. On a failure, releases the unsent claims and throws, so BullMQ retries.
+
+  `EmailMessage.attachments` carries the PDF to SendGrid (`disposition: attachment`) or to the console preview folder.
+
+### Load tests (### Load tests (`infra/k6/`, `scripts/loadtest-*`, `packages/db/scripts/verify-inventory.ts`)
 
 - **Target:** `loadtest-server.mjs` sets `NODE_ENV=production`, points `DATABASE_URL` at `festpass_perf` and `REDIS_URL` at database 3, sends revalidation to a closed port, and imports `dist/server.js`. `BOOKING_GATE=off` from the shell turns the gate off (`orders/gate.ts` then reports `skipped` without calling Redis).
 - **Setup:** `loadtest-setup.ts` inserts a club and its owner, creates, prices and publishes the event through the API (so publishing loads the gate's stock as in production), inserts the buyers with `createManyAndReturn` and signs a 2-hour token for each with `JWT_ACCESS_SECRET`.
@@ -446,6 +466,7 @@ See the full table in the [project README](../../README.md#environment-variables
 - **Day 18:** PDF tickets and email: `email_log` (migration) with claim/sent for once-only sending; worker `EmailProvider` (SendGrid dynamic templates, console preview), `send-tickets` (pdfkit + qrcode PDF in a private prefix, 24-hour pre-signed link, inline QR), `send-order-expired`, `send-refund-issued`; processors take a `WorkerDeps` object; `GET /orders/:id/tickets-pdf`; worker env for keys, storage and email.
 - **Day 19:** check-in: `POST /events/:eventId/checkins` and `/batch`, `requireEventPermission`, `checkInTicket()` (guarded `UPDATE` with `qr_version`), `ScanEvent` on a MongoDB time-series collection written after the commit, `write-scan-event` retry job, `MONGODB_URI` in the worker; every queue (including `emails`) now shows in Bull Board.
 - **Day 20:** for the scanner: `GET /events/:eventId/checkins/manifest` and `listTicketsForGate()`; `tickets.checked_in_scan_id` (migration) and an optional `clientScanId` on `POST /checkins`, so a re-sent scan gets its original answer instead of a false conflict.
+- **Day 26:** sponsors: organizer routes, booth listing, `POST /booths/:id/scans`, `/sponsors/mine` and `/sponsors/:id/analytics`; `sponsorPipeline()` with small-group folding; the `reports` queue, `sendSponsorReport` job, `buildSponsorReportPdf()`, email attachments and `SENDGRID_TEMPLATE_SPONSOR_REPORT`; `sponsor_report_log` table.
 - **Day 25:** analytics endpoints (`/analytics/sales`, `/analytics/checkins`) with the `analytics:read` permission and a 30 s cache; `tierSales()`/`salesByDay()` in `@festpass/db/analytics`; `checkinPipeline()` and the scan index in `@festpass/mongo`; `pnpm demo:analytics` and `pnpm perf:explain-mongo`.
 - **Day 24:** load tests: `scripts/loadtest-server.mjs` (production build against `festpass_perf` and Redis database 3), `scripts/loadtest-setup.ts`, k6 scripts in `infra/k6/`, `findInventoryProblems()` and `pnpm loadtest:verify`; `BOOKING_GATE` env var; the booking transaction takes the tickets last and refuses an already sold-out tier before writing.
 - **Day 23:** cache-aside for `GET /events/:slug` and `GET /events` (`lib/cache.ts`) with generation-based invalidation, a shared load per key and live stock from `inv:*`; `compression` and `Cache-Control`; `pnpm perf:seed` and `pnpm perf:explain`; `tickets.event_id` with a two-column foreign key, `tickets(event_id, checked_in_at)` and a partial index for the sweeper.
