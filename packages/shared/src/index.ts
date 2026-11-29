@@ -33,3 +33,4 @@ export * from './realtime.ts';
 export * from './waiting-room.ts';
 export * from './analytics.ts';
 export * from './sponsors.ts';
+export * from './copilot.ts';

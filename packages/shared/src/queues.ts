@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SCAN_RESULTS } from './checkins.ts';
+import { ANNOUNCEMENT_AUDIENCES } from './copilot.ts';
 
 // Queue and job names and job payloads, shared by the API (which adds jobs) and the worker (which runs
 // them). Payloads are validated with Zod in the worker, because a job can outlive the code that queued it.
@@ -27,6 +28,7 @@ export const JOBS = {
   writeScanEvent: 'write-scan-event',
   admitWaitingRooms: 'admit-waiting-rooms',
   sendSponsorReport: 'send-sponsor-report',
+  sendAnnouncement: 'send-announcement',
 } as const;
 
 /** The emails an order can get; each is sent at most once per order (email_log). */
@@ -35,6 +37,7 @@ export const EMAIL_TEMPLATES = [
   'order-expired',
   'refund-issued',
   'sponsor-report',
+  'announcement',
 ] as const;
 export type EmailTemplate = (typeof EMAIL_TEMPLATES)[number];
 
@@ -90,3 +93,17 @@ export const sponsorReportJobSchema = z.object({
   requestId: z.string().optional(),
 });
 export type SponsorReportJob = z.infer<typeof sponsorReportJobSchema>;
+
+/**
+ * An announcement the organizer sent from a copilot draft (jobId = announcement-{draftId}). The text is
+ * frozen in the job as the organizer last saw it; the worker emails each order's buyer once.
+ */
+export const announcementJobSchema = z.object({
+  eventId: z.uuid(),
+  draftId: z.uuid(),
+  audience: z.enum(ANNOUNCEMENT_AUDIENCES),
+  subject: z.string().min(1).max(150),
+  body: z.string().min(1).max(5000),
+  requestId: z.string().optional(),
+});
+export type AnnouncementJob = z.infer<typeof announcementJobSchema>;
