@@ -10,6 +10,8 @@ import { orgEventRoutes, publicEventRoutes } from './modules/events/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { adminApiRoutes, queueDashboard } from './modules/admin/routes.js';
 import { analyticsRoutes } from './modules/analytics/routes.js';
+import { anthropicLlm, type LlmClient } from './modules/copilot/llm.js';
+import { copilotRoutes } from './modules/copilot/routes.js';
 import {
   boothRoutes,
   eventBoothRoutes,
@@ -31,6 +33,8 @@ export interface AppDeps {
   readinessChecks?: ReadinessChecks;
   /** Tests pass small limits to see throttling without changing the env for every other suite. */
   rateLimits?: Partial<RateLimits>;
+  /** Tests pass a scripted model; null switches the copilot off. Default: Anthropic if a key is set. */
+  llm?: LlmClient | null;
 }
 
 export interface RateLimits {
@@ -39,17 +43,28 @@ export interface RateLimits {
   orders: Limit;
   presign: Limit;
   queueJoin: Limit;
+  copilot: Limit;
 }
+
+const defaultLlm = () =>
+  env.ANTHROPIC_API_KEY
+    ? anthropicLlm({ apiKey: env.ANTHROPIC_API_KEY, model: env.COPILOT_MODEL })
+    : null;
 
 // Building the app separately from listening lets tests call it with Supertest
 // without opening a real port.
-export function createApp({ readinessChecks = defaultReadinessChecks, rateLimits }: AppDeps = {}) {
+export function createApp({
+  readinessChecks = defaultReadinessChecks,
+  rateLimits,
+  llm = defaultLlm(),
+}: AppDeps = {}) {
   const limits: RateLimits = {
     login: env.RATE_LIMIT_LOGIN,
     register: env.RATE_LIMIT_REGISTER,
     orders: env.RATE_LIMIT_ORDERS,
     presign: env.RATE_LIMIT_PRESIGN,
     queueJoin: env.RATE_LIMIT_QUEUE_JOIN,
+    copilot: env.RATE_LIMIT_COPILOT,
     ...rateLimits,
   };
   const app = express();
@@ -66,6 +81,7 @@ export function createApp({ readinessChecks = defaultReadinessChecks, rateLimits
 
   app.use('/api/v1/health', healthRoutes(readinessChecks));
   app.use('/api/v1/auth', authRoutes(limits));
+  app.use('/api/v1/orgs/:orgId/copilot', copilotRoutes(limits.copilot, llm));
   app.use('/api/v1/orgs/:orgId/events/:eventId/analytics', analyticsRoutes());
   app.use('/api/v1/orgs/:orgId/events/:eventId/sponsors', orgSponsorRoutes());
   app.use('/api/v1/orgs/:orgId/events', orgEventRoutes());

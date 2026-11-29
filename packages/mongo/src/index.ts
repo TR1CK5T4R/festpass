@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { ScanEvent } from './scan-event.js';
 
 export * from './analytics.js';
+export * from './copilot-conversation.js';
 export * from './scan-event.js';
 export * from './sponsor-analytics.js';
 
