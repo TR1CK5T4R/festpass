@@ -1,5 +1,6 @@
 'use client';
 
+import { can } from '@festpass/shared';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, type ReactNode } from 'react';
@@ -54,6 +55,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
 const tabs = [
   { href: '/dashboard', label: 'Events' },
   { href: '/dashboard/members', label: 'Members' },
+  { href: '/dashboard/copilot', label: 'Copilot', needs: 'analytics:read' as const },
   { href: '/scan', label: 'Scanner' },
 ];
 
@@ -62,19 +64,23 @@ function Nav() {
   const { current } = useOrgs();
   if (!current) return null;
   // Event pages live under /dashboard/orgs/..., and they belong to the Events tab.
-  const active = pathname.startsWith('/dashboard/members') ? '/dashboard/members' : '/dashboard';
+  const active =
+    ['/dashboard/members', '/dashboard/copilot'].find((p) => pathname.startsWith(p)) ??
+    '/dashboard';
   return (
     <nav aria-label="Dashboard" className="flex gap-1">
-      {tabs.map((t) => (
-        <Link
-          key={t.href}
-          href={t.href}
-          aria-current={active === t.href ? 'page' : undefined}
-          className={`rounded-control px-3 py-1.5 text-sm ${active === t.href ? 'bg-brand-50 font-medium text-brand-700' : 'text-muted hover:text-ink'}`}
-        >
-          {t.label}
-        </Link>
-      ))}
+      {tabs
+        .filter((t) => !t.needs || can(current.role, t.needs))
+        .map((t) => (
+          <Link
+            key={t.href}
+            href={t.href}
+            aria-current={active === t.href ? 'page' : undefined}
+            className={`rounded-control px-3 py-1.5 text-sm ${active === t.href ? 'bg-brand-50 font-medium text-brand-700' : 'text-muted hover:text-ink'}`}
+          >
+            {t.label}
+          </Link>
+        ))}
     </nav>
   );
 }
