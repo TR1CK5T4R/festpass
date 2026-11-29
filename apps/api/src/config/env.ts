@@ -58,6 +58,7 @@ const envSchema = z
     RATE_LIMIT_ORDERS: rateLimit('10/30'),
     RATE_LIMIT_PRESIGN: rateLimit('10/10'),
     RATE_LIMIT_QUEUE_JOIN: rateLimit('10/30'),
+    RATE_LIMIT_COPILOT: rateLimit('10/10'),
     // Razorpay, test mode only: a live key (rzp_live_...) is refused at startup. Optional so the app runs
     // without an account; POST /orders/:id/pay answers 503 until both are set.
     RAZORPAY_KEY_ID: z.preprocess(
@@ -68,6 +69,14 @@ const envSchema = z
         .optional(),
     ),
     RAZORPAY_KEY_SECRET: z.preprocess(blankAsUnset, z.string().optional()),
+    // The organizer copilot (Anthropic). Optional: without a key the copilot answers 503 and the rest of
+    // the API is unaffected. Read only here, on the server; it never reaches the web app or the logs.
+    ANTHROPIC_API_KEY: z.preprocess(blankAsUnset, z.string().startsWith('sk-ant-').optional()),
+    COPILOT_MODEL: z.string().min(1).default('claude-haiku-5-5'),
+    // Limits on one question: model calls, wall-clock time, and tokens (input + output, all calls).
+    COPILOT_MAX_ITERATIONS: z.coerce.number().int().min(1).max(10).default(5),
+    COPILOT_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(45_000),
+    COPILOT_TOKEN_BUDGET: z.coerce.number().int().min(1000).default(60_000),
     // Chosen by us and entered in Razorpay's webhook settings; signs every webhook. Without it,
     // POST /webhooks/razorpay answers 503 (Razorpay keeps retrying until it is set).
     RAZORPAY_WEBHOOK_SECRET: z.preprocess(blankAsUnset, z.string().min(16).optional()),

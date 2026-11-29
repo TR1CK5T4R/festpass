@@ -19,6 +19,7 @@
     "demo:analytics": "tsx --conditions=development --env-file-if-exists=../../.env scripts/seed-analytics-demo.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.7.0",
     "@aws-sdk/client-s3": "^3.1161.0",
     "@aws-sdk/s3-presigned-post": "^3.1161.0",
     "@aws-sdk/s3-request-presigner": "^3.1161.0",
