@@ -1,3 +1,5 @@
+import { prisma } from '@festpass/db';
+import { findAnnouncementRecipients } from '@festpass/db/announcements';
 import {
   findOverdueHolds,
   findWaitingRoomEvent,
@@ -30,6 +32,7 @@ import {
   JOBS,
   orderEmailJobSchema,
   refundPaymentJobSchema,
+  announcementJobSchema,
   scanEventJobSchema,
   sponsorReportJobSchema,
   storageKeys,
@@ -436,6 +439,40 @@ export async function sendSponsorReport(data: unknown, deps: WorkerDeps) {
   return { sent };
 }
 
+/**
+ * send-announcement: an email the organizer wrote with the copilot and then sent by clicking Send. The
+ * copilot itself can only draft. Each order's buyer gets it once: the claim in email_log is keyed by
+ * order and draft, so a retry (or a second run) skips everyone already sent to and finishes the rest.
+ */
+export async function sendAnnouncement(data: unknown, deps: WorkerDeps) {
+  const { eventId, draftId, audience, subject, body, requestId } =
+    announcementJobSchema.parse(data);
+  const key = `announcement:${draftId}`;
+  const recipients = await findAnnouncementRecipients(eventId, audience);
+  const event = await prisma.event.findUnique({ where: { id: eventId }, select: { title: true } });
+  let sent = 0;
+  for (const { orderId, user } of recipients) {
+    if (!(await claimEmail(orderId, key))) continue;
+    try {
+      await need(deps, 'email').send({
+        to: user,
+        template: 'announcement',
+        data: { name: user.name, eventTitle: event?.title ?? '', subject, body },
+      });
+      await markEmailSent(orderId, key);
+      sent++;
+    } catch (err) {
+      await releaseEmailClaim(orderId, key);
+      throw err;
+    }
+  }
+  deps.log.info(
+    { eventId, draftId, requestId, sent, recipients: recipients.length },
+    'announcement sent',
+  );
+  return { sent };
+}
+
 /** Routes a job to its processor by name. */
 export function processJob(job: Job, deps: WorkerDeps) {
   const jobDeps = {
@@ -465,6 +502,8 @@ export function processJob(job: Job, deps: WorkerDeps) {
       return admitWaitingRooms(jobDeps);
     case JOBS.sendSponsorReport:
       return sendSponsorReport(job.data, jobDeps);
+    case JOBS.sendAnnouncement:
+      return sendAnnouncement(job.data, jobDeps);
     default:
       throw new Error(`unknown job ${job.name}`);
   }

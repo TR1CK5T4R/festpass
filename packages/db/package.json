@@ -53,6 +53,11 @@
       "development": "./src/sponsors.ts",
       "types": "./dist/sponsors.d.ts",
       "default": "./dist/sponsors.js"
+    },
+    "./announcements": {
+      "development": "./src/announcements.ts",
+      "types": "./dist/announcements.d.ts",
+      "default": "./dist/announcements.js"
     }
   },
   "scripts": {
