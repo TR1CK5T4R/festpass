@@ -20,7 +20,7 @@ Back to the [project README](../../README.md) · See also the [backend README](.
 | Virtual waiting room | attendees | `/queue/[slug]` | Done (Day 22) |
 | Analytics charts | owners, managers | `/dashboard/orgs/[orgId]/events/[eventId]` | Done (Day 25) |
 | Sponsor dashboard and booth-mode scanning | sponsors, volunteers | `/sponsor`, `/sponsor/[sponsorId]`, `/scan` | Done (Day 26) |
-| AI copilot chat | organizers | dashboard | Planned (Day 27) |
+| AI copilot chat | owners, managers | `/dashboard/copilot` | Done (Day 27) |
 
 Only rows marked **Done** exist in the code. Everything else describes the design and is filled in as it is built.
 
@@ -168,6 +168,14 @@ Route groups (folders in parentheses) organise pages without appearing in URLs: 
   - Branch and year bars, where "Other" collects groups under 3, and a table view per booth.
   - The buyer header shows "Sponsor portal" only when `GET /sponsors/mine` returns something.
 
+## Copilot (Day 27)
+
+- **Page** (`app/(app)/(dashboard)/dashboard/copilot/page.tsx`): a "Copilot" tab, shown only for roles with `analytics:read`. Conversations are listed on the left (the user's own, in the selected club). There are example questions to click, and Enter sends.
+- **Answers:** each assistant message shows its tool results first (`components/copilot/tool-result.tsx`) as tables (events, tiers, colleges, sponsors) or Recharts columns (sales per day, entries per bucket), then the model's text. A refused call (another club's event, bad arguments) shows the executor's error, and a stopped answer says why (step limit, budget, timeout).
+- **Drafts** (`components/copilot/draft-card.tsx`): labelled "Draft, not sent" with the recipient count. The subject and body can be edited. Send opens a confirmation, then posts the edited text to the API; the copilot itself can't send.
+- **Note:** the scroll-to-bottom effect has a block body on purpose. Newer browsers return a Promise from `scrollIntoView`, and an arrow returning it made React treat it as a cleanup function and crash the page.
+
+## Rendering strategy
 ## Rendering strategy
 ## Rendering strategy
 
@@ -245,6 +253,7 @@ The API must list the web app's origin in `WEB_ORIGINS` for CORS.
 - **Day 15:** booking and checkout: **Book** link on public pages, `(buyer)` route group with a login guard and `?next=` return, `/book/[slug]` with a per-attempt Idempotency-Key in `sessionStorage`, `/checkout/[orderId]` with countdown, Razorpay Checkout (test mode) and confirmation polling; the API client can send extra headers.
 - **Day 18:** My Tickets page (`/tickets`) with browser-drawn QR codes and a Download PDF button that fetches a fresh pre-signed link; links to it from checkout and the booking header.
 - **Day 20:** scanner PWA at `/scan`: gate setup, camera scanning with `@zxing/browser` and a paste fallback, online check-in with an offline fallback (signature, event, version and on-this-phone checks; IndexedDB queue via `idb`), ticket list download, sync with a "Needs a look" list, web app manifest and hand-written service worker; the API client tells "unreachable" from "logged out"; Scanner link in the dashboard.
+- **Day 27:** the copilot chat at `/dashboard/copilot` with tool results as tables and charts, and editable drafts that only send after Send and a confirmation.
 - **Day 26:** sponsor management on the event page, booth mode in `/scan`, and the sponsor portal at `/sponsor` with a heatmap and breakdowns (aggregates only).
 - **Day 25:** analytics on the organizer's event page: four Recharts charts with stat tiles and table views, for owners and managers.
 - **Day 22:** waiting room at `/queue/[slug]`: place in line, estimated wait, automatic redirect and a place that survives a reload; the book page sends the admission token and redirects when it has none; `onQueueAdmitted` on `useEventSocket`.

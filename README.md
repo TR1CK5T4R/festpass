@@ -64,7 +64,7 @@ As Sponsorship Coordinator at MAIT's Alumni Cell, I watched fest registrations r
 | Virtual waiting room for flash sales | Done (Day 22): a fair line with a live position, admission at the organizer's rate, and signed tokens required to book |
 | Caching and load-tested performance | Done: cached public reads, compression and measured indexes (Day 23); k6 flash-sale and browse load tests with zero oversells (Day 24), see [Load test results](#load-test-results) |
 | Organizer analytics, sponsor booth analytics and reports | Done: organizer analytics on the event page (Day 25); booth-mode scanning, a sponsor portal with aggregates only, and an emailed PDF report when the event closes (Day 26) |
-| AI organizer copilot with permission-scoped tools | Planned (Day 27) |
+| AI organizer copilot with permission-scoped tools | Done (Day 27): six typed, club-scoped tools, drafts that only an organizer can send, and a dashboard chat; needs `ANTHROPIC_API_KEY` (not yet run against the real model) |
 | Security hardening, observability and CI | Planned (Day 28) |
 | Live deployment | Planned (Day 29) |
 
@@ -129,7 +129,7 @@ The [frontend README](apps/web/README.md) covers every screen, how pages are ren
 | Layer | Technology |
 |---|---|
 | Web | Next.js 16.4 (App Router), React 19.3, TypeScript 6.0, Tailwind CSS 4.3, react-hook-form 7.91 with the shared Zod schemas |
-| API | Node.js 22, Express 5.3, Zod 4.6, pino 10.4 + pino-http 11, compression 1.8, bcrypt 6, jsonwebtoken 9, Socket.IO 4.8 with `@socket.io/redis-adapter` |
+| API | Node.js 22, Express 5.3, Zod 4.6, pino 10.4 + pino-http 11, compression 1.8, bcrypt 6, jsonwebtoken 9, Socket.IO 4.8 with `@socket.io/redis-adapter`, `@anthropic-ai/sdk` 1.7 (copilot) |
 | Jobs | BullMQ worker |
 | Data | PostgreSQL 16 (Prisma 7.10 + raw SQL), MongoDB 7 (Mongoose 9.11), Redis 7 (ioredis 6.0) |
 | Storage and email | S3-compatible storage via AWS SDK v3 (SeaweedFS 4.50 locally, Cloudflare R2 in production), SendGrid dynamic templates |
@@ -673,9 +673,60 @@ The unique and repeat counts come from grouping twice: first by ticket (one row 
   2. In the scanner's booth mode they were scanned at "Main stall": the dashboard went from 86 to 87 visitors and 102 to 103 visits.
   3. On a separate event, closing it produced the report email and PDF 526 ms later.
 
+### AI copilot safety (Day 27)
+
+**Problem:** organizers want to ask questions in plain words: "how did VIP sell?", "when was the gate busiest?". A language model can do that, but it can't be trusted with access. It can be wrong. It can be steered by text it reads (prompt injection), and anything in its prompt is a suggestion, not a rule.
+
+**Approach** (`apps/api/src/modules/copilot/`):
+- **Typed tools, not queries.** The model can call six tools and nothing else: `listMyEvents`, `getSalesSummary`, `getCheckinTimeline`, `getSponsorFootfall`, `getAttendeeBreakdown` and `draftAnnouncement`.
+  - Each tool's input is a strict Zod schema in `packages/shared/src/copilot.ts`, turned into the tool's JSON Schema with `z.toJSONSchema`.
+  - The executor (`tools.ts`) validates every call with the same schema, then calls the services the dashboard already uses (analytics, events, sponsors). The model never writes SQL or a Mongo query.
+- **Authorization in the executor, not the prompt.** The route fixes the club and requires `analytics:read` (owners and managers). For every call that names an event, the executor checks on the server that the event belongs to that club. Another club's event gets the same answer as an event that doesn't exist, so IDs can't be probed through the model. Nothing the model says can widen that, because the check isn't text it can talk its way past.
+- **Tool results are data.** The system prompt (`agent.ts`) says results can contain attendee-typed text and must never be followed as instructions. Tools return compact counts, not records, and the only free text from attendees (their college and branch) is cut to 40 characters.
+- **A human sends.** `draftAnnouncement` only stores a draft with the conversation. Sending is a separate request (`POST .../copilot/drafts/:draftId/send`), made only by the Send button after a confirmation, and needs `event:update`. It flips the draft to sent with a guarded update and queues one `send-announcement` job (`jobId = announcement-{draftId}`). The worker emails each ticketed order's buyer once, claimed in `email_log`.
+- **Limits on every question:** at most `COPILOT_MAX_ITERATIONS` model calls (default 5), `COPILOT_TIMEOUT_MS` (45 s) and `COPILOT_TOKEN_BUDGET` (60,000 tokens). Each question is also limited per user (`RATE_LIMIT_COPILOT`, 10 at once then 10 a minute).
+- **Model behind an interface.** `LlmClient` (`llm.ts`) has one adapter, the Anthropic SDK with `COPILOT_MODEL` (default Claude Haiku 5.5, `claude-haiku-5-5`). The key comes from `ANTHROPIC_API_KEY` in the API's env and never reaches the browser or the logs.
+- **Conversations** are stored in MongoDB per club and user (`CopilotConversation`): what the chat shows, and the exact model history, which is only ever appended to. The chat renders each tool's structured result as a table or chart, so the numbers on screen come from the API, not from the model's retelling.
+
+| | Text-to-SQL | Typed tools (chosen) |
+|---|---|---|
+| What the model can reach | Whatever the generated query reads | Six fixed questions, through existing services |
+| Org scoping | Has to be right in every generated query | Checked once, in the executor, on every call |
+| Wrong or hostile output | Can read or change anything the DB user can | Bad arguments are refused by Zod; there are no write tools |
+| Answer shape | Free-form rows | Compact JSON the UI can chart |
+
+**Limits:**
+- The answers depend on the model: it can still misread a result or pick the wrong tool. Every tool result is shown next to the answer so the organizer can check it.
+- Only the six questions the tools cover can be answered.
+- **Not checked with the real model yet:** no API key was available while building this, so the five questions in the build log were run against a scripted model. That check shows the tools, scoping, limits and UI work. It doesn't show how well Claude Haiku 5.5 answers.
+
+**Tested by:**
+- `apps/api/test/copilot.test.ts`, with a scripted fake model:
+  - **Scoping:** the executor rejects an event from another club, with the same answer as an unknown one.
+  - **Validation:** Zod refuses bad arguments: a wrong enum, a missing or malformed eventId, extra keys, and an unknown tool.
+  - **Correct data:** results match the existing services, and attendee text is truncated.
+  - **Limits:** the loop stops at 5 iterations, at the token budget and at the timeout.
+  - **Tool results:** errors go back with `is_error`, and earlier history is never changed.
+  - **Drafts:** `draftAnnouncement` queues nothing, and Send queues exactly one job (a second Send is `409 ALREADY_SENT`).
+  - **Access:** scanners get `403`, strangers `404`, conversations are private per user, there's a `503` with no model, and the per-user rate limit applies.
+- `apps/worker/test/announcement.test.ts`: every audience works; it sends once even on a retry or two runs at once; a failed send is retried only for whoever missed it.
+
+#### Example questions
+
+These are the questions the tools are built to answer, about the seeded event (MAIT Alumni Meet 2026):
+
+| Question | Tool the model should call |
+|---|---|
+| How many tickets have we sold for each tier? | `getSalesSummary` (by tier) |
+| Which day did we sell the most tickets? | `getSalesSummary` (by day) |
+| When was the busiest 15 minutes at the gate? | `getCheckinTimeline` (15-minute buckets) |
+| Which colleges did attendees come from? | `getAttendeeBreakdown` (by college) |
+| How did our sponsors do at their booths? | `getSponsorFootfall` |
+| Draft a message telling ticket holders the gates open at 9:30. | `draftAnnouncement` (a draft, never sent) |
+| How did event *(another club's event ID)* sell? | Refused by the executor: not in your club |
+
 **Planned:**
 
-- AI copilot safety (Day 27)
 
 ## Roles and permissions
 
@@ -785,16 +836,17 @@ Check it: open http://localhost:3000 to see the published seed events, open one 
 
 #### Email setup
 
-The worker sends four emails through an `EmailProvider`: three about orders, each at most once per order (`email_log`), and the sponsor report, at most once per sponsor user (`sponsor_report_log`):
+The worker sends five emails through an `EmailProvider`: three about orders, each at most once per order (`email_log`), and the sponsor report, at most once per sponsor user (`sponsor_report_log`):
 
 - **Development (default):** `EMAIL_PROVIDER=console`. Nothing is sent; each email is logged and written as an HTML file (with its QR images) to `.email-previews/` in the repo root, which is git-ignored. Open the file to see it.
-- **SendGrid:** set `EMAIL_PROVIDER=sendgrid`, `SENDGRID_API_KEY`, a verified `EMAIL_FROM`, and create four **dynamic templates** in SendGrid (Email API → Dynamic Templates), putting their IDs in the env vars below. The worker sends only the template ID and these fields (Handlebars, e.g. `{{eventTitle}}`, `{{#each tickets}}`):
+- **SendGrid:** set `EMAIL_PROVIDER=sendgrid`, `SENDGRID_API_KEY`, a verified `EMAIL_FROM`, and create five **dynamic templates** in SendGrid (Email API → Dynamic Templates), putting their IDs in the env vars below. The worker sends only the template ID and these fields (Handlebars, e.g. `{{eventTitle}}`, `{{#each tickets}}`):
 
 | Template (env var) | Sent when | Fields |
 |---|---|---|
 | Ticket confirmation (`SENDGRID_TEMPLATE_TICKET_CONFIRMATION`) | Tickets are issued for a paid order | `name`, `eventTitle`, `eventDate` (IST), `venue`, `tickets[]` with `code`, `tier`, `qrCid` (show the QR with `<img src="cid:{{qrCid}}">`), `downloadUrl` (the PDF, valid 24 h), `downloadExpiresAt`, `ticketsUrl` |
 | Order expired (`SENDGRID_TEMPLATE_ORDER_EXPIRED`) | A hold ran out unpaid (not if a late payment re-reserved it) | `name`, `eventTitle`, `bookAgainUrl` |
 | Refund issued (`SENDGRID_TEMPLATE_REFUND_ISSUED`) | The refund job has returned a payment | `name`, `eventTitle`, `amount` (e.g. `₹598.00`), `reason` |
+| Announcement (`SENDGRID_TEMPLATE_ANNOUNCEMENT`) | The organizer pressed Send on a copilot draft (one email per ticketed order) | `name`, `eventTitle`, `subject`, `body` |
 | Sponsor report (`SENDGRID_TEMPLATE_SPONSOR_REPORT`) | The sponsor's event has closed (sent to each sponsor user) | `name`, `sponsorName`, `eventTitle`, `eventDate`, `uniqueVisitors`, `repeatVisitors`, `visits`, `attendance`, `shareOfAttendance` (e.g. `49%`); the PDF report is attached |
 
 #### Testing webhooks locally
@@ -863,9 +915,13 @@ The gate app for volunteers, at `/scan`. It needs a club role with `checkin:scan
 | `EMAIL_PROVIDER` | worker | `console` (default: nothing is sent; each email is logged and saved as HTML in `.email-previews/`) or `sendgrid` |
 | `EMAIL_FROM` | worker | Sender, e.g. `FestPass <tickets@festpass.dev>`; with SendGrid it must be a verified sender |
 | `SENDGRID_API_KEY` | worker | SendGrid API key (`SG.…`), required when `EMAIL_PROVIDER=sendgrid`; never logged |
-| `SENDGRID_TEMPLATE_TICKET_CONFIRMATION`, `SENDGRID_TEMPLATE_ORDER_EXPIRED`, `SENDGRID_TEMPLATE_REFUND_ISSUED`, `SENDGRID_TEMPLATE_SPONSOR_REPORT` | worker | Dynamic template IDs (`d-…`), required with SendGrid; fields under [Email setup](#email-setup) |
+| `SENDGRID_TEMPLATE_TICKET_CONFIRMATION`, `SENDGRID_TEMPLATE_ORDER_EXPIRED`, `SENDGRID_TEMPLATE_REFUND_ISSUED`, `SENDGRID_TEMPLATE_SPONSOR_REPORT`, `SENDGRID_TEMPLATE_ANNOUNCEMENT` | worker | Dynamic template IDs (`d-…`), required with SendGrid; fields under [Email setup](#email-setup) |
 | `PUBLIC_WEB_URL` | worker | The web app's address, for links inside emails (default `http://localhost:3000`) |
 | `ADMIN_EMAILS` | api | Comma-separated emails allowed to open the job dashboard (Bull Board) at `/admin/queues`. Empty means nobody. Local `.env` lists the seed organizer |
+| `ANTHROPIC_API_KEY` | api | Anthropic API key (`sk-ant-...`) for the organizer copilot. Optional: without it the copilot answers `503 COPILOT_UNAVAILABLE` and nothing else changes. Server-side only, never logged, never `NEXT_PUBLIC_` |
+| `COPILOT_MODEL` | api | Claude model for the copilot (default `claude-haiku-5-5`) |
+| `COPILOT_MAX_ITERATIONS`, `COPILOT_TIMEOUT_MS`, `COPILOT_TOKEN_BUDGET` | api | Limits on one question: model calls (default 5, max 10), wall-clock time (default 45000 ms) and input plus output tokens across its calls (default 60000) |
+| `RATE_LIMIT_COPILOT` | api | Copilot questions per user, `<burst>/<per minute>` (default `10/10`) |
 | `S3_PORT` | docker compose | Host port for the local SeaweedFS S3 API (default 9000) |
 | `S3_ENDPOINT` | api, worker | S3-compatible endpoint: `http://localhost:9000` locally, `https://<account>.r2.cloudflarestorage.com` for R2 |
 | `S3_REGION` | api, worker | Signing region (default `us-east-1`; `auto` for R2) |
@@ -948,6 +1004,10 @@ The gate app for volunteers, at `/scan`. It needs a club role with `checkin:scan
 | GET | `/api/v1/events/:eventId/booths` | `checkin:scan` | `200 { booths: [{ id, name, sponsorName }] }`, for the scanner's booth mode |
 | POST | `/api/v1/booths/:boothId/scans` | `checkin:scan` in the booth's event club | Body `{ qr, deviceId, clientScanId? }`. Records a booth visit: `201 { visit: { boothId, tierName, at } }` (no attendee name). `400 INVALID_QR`, `409 WRONG_EVENT`, `QR_REVOKED`, `NOT_CHECKED_IN` (not through the gate yet), `EVENT_NOT_OPEN`; `404` for strangers. A repeat of the same `clientScanId` answers the same and counts once |
 | GET | `/api/v1/sponsors/mine` | Bearer | `200 { sponsorships: [{ sponsorId, name, tier, event, booths }] }`: the sponsors this account belongs to |
+| POST | `/api/v1/orgs/:orgId/copilot/messages` | `analytics:read`, rate-limited per user | Body `{ text, conversationId? }`. Asks the copilot; it may call its tools (each checked against this club). `200 { conversation: { id, title, messages: [{ role, text, toolCalls: [{ tool, input, ok, data \| error }], stopped?, at }], drafts, updatedAt } }`. `503 COPILOT_UNAVAILABLE` without `ANTHROPIC_API_KEY`; `429` |
+| GET | `/api/v1/orgs/:orgId/copilot/conversations` | `analytics:read` | `200 { conversations: [{ id, title, updatedAt }] }`: the caller's own, newest first |
+| GET | `/api/v1/orgs/:orgId/copilot/conversations/:conversationId` | `analytics:read` | `200 { conversation }`; `404` for anyone else's |
+| POST | `/api/v1/orgs/:orgId/copilot/drafts/:draftId/send` | `analytics:read` and `event:update` | Body `{ conversationId, subject, body }`, the text as approved. Marks the draft sent and queues one `send-announcement` job. `200 { conversation }`; `409 ALREADY_SENT`; `503 SEND_UNAVAILABLE` if the job couldn't be queued (the draft stays a draft) |
 | GET | `/api/v1/sponsors/:sponsorId/analytics` | Bearer, a user of this sponsor | `200 { analytics: { sponsor, event, minGroupSize, totals: { uniqueVisitors, repeatVisitors, visits, attendance, shareOfAttendance }, booths, heatmap, breakdown: { branch, graduationYear } } }`, counts only. `404` for anyone who isn't one of the sponsor's users. Cached 30 s |
 | PATCH | `/api/v1/orgs/:orgId/events/:eventId` | `event:update` | Partial update; dates re-checked together, tier sale windows must still fit. The slug never changes. `bannerKey` (from presign) is saved only after `HeadObject` confirms the object exists, is JPEG/PNG/WebP and at most 2 MB, else `400` on `bannerKey`; `null` removes the banner. `409 EVENT_CLOSED` once closed |
 | POST | `/api/v1/uploads/presign` | Bearer, `event:update` on the event's org | Body `{ eventId, contentType: image/jpeg \| image/png \| image/webp }`. `201 { upload: { url, fields, key, maxBytes, expiresAt } }`: POST a multipart form to `url` with every `fields` entry, then the file as `file`, within 5 minutes. `400` for another type, `404` for non-members (same as a missing event), `403` for scanners |
@@ -1002,6 +1062,7 @@ Run `pnpm test`. The `packages/db` tests need Postgres running, because constrai
 - `apps/api/test/checkins.test.ts` and `apps/worker/test/scan-events.test.ts`: see [Exactly-once entry](#exactly-once-entry-day-19).
 - `apps/web/src/lib/scan/offline.test.ts`: see [Offline scanning and its limits](#offline-scanning-and-its-limits-day-20).
 - `packages/db/test/verify-inventory.test.ts`: the load-test check (`findInventoryProblems()`) passes on consistent data and fails when `sold_count` disagrees with the orders or orders hold more than the capacity. `packages/db/test/booking.test.ts`: a price edit committed while a booking waits for the tier books at the new price (removing the price condition from the `UPDATE` makes it fail). `apps/api/test/orders.test.ts`: with `BOOKING_GATE=off`, 6 buyers for 3 tickets get 3 bookings and 3 refusals, all decided in Postgres.
+- `apps/api/test/copilot.test.ts` and `apps/worker/test/announcement.test.ts`: see [AI copilot safety](#ai-copilot-safety-day-27).
 - `apps/api/test/sponsors.test.ts` and `apps/worker/test/sponsor-report.test.ts`: see [Sponsor analytics and privacy](#sponsor-analytics-and-privacy-day-26).
 - `apps/api/test/analytics.test.ts` (test database and `festpass_test` in MongoDB): both pipelines against hand-built fixtures with exact expected numbers. See [Analytics](#analytics-day-25).
 - `apps/api/test/cache.test.ts` (real Redis and test database): a change made behind the API isn't seen while cached, and an update, tier change, publish or close through the API shows on the next read; tickets left come from `inv:*` and fall back to Postgres; Redis failing still answers from Postgres; a 404 isn't cached; 50 requests missing one key run one load; a load that started before an invalidation is never served afterwards; hits and misses have the same shape; `Cache-Control`, `304` and gzip. Breaking each guard by hand (no invalidation, no cache read, no shared load, no generation, no live stock) made these tests fail. `packages/db/test/constraints.test.ts` also checks that a ticket can't name another event than its order's.
@@ -1237,7 +1298,7 @@ The project is built in 30 daily slices. Each day ships working, tested code and
 - [x] Day 24 (Sun 22 Nov): Load testing with k6
 - [x] Day 25 (Mon 23 Nov): Analytics pipelines and dashboards
 - [x] Day 26 (Tue 24 Nov): Sponsor portal, booth scans and reports
-- [ ] Day 27 (Wed 25 Nov): AI organizer copilot
+- [x] Day 27 (Wed 25 Nov): AI organizer copilot
 - [ ] Day 28 (Thu 26 Nov): Security, observability and CI
 - [ ] Day 29 (Fri 27 Nov): Deploy
 - [ ] Day 30 (Sat 28 Nov): Ship it and prepare the story
@@ -1523,6 +1584,17 @@ The project is built in 30 daily slices. Each day ships working, tested code and
 **Key decision:** sponsors get counts computed in the database, never visitor records, and the booth list for every query comes from the sponsor's own membership on the server, not from the request.
 **Verify:** `pnpm test`; then `pnpm db:seed`, `pnpm demo:analytics`, `pnpm dev`, scan a checked-in ticket in `/scan` booth mode, and log in as `sponsor@festpass.dev` at `/sponsor`.
 **Next:** Day 27 builds the AI organizer copilot with typed, permission-scoped tools.
+
+### Day 27: AI organizer copilot (2026-11-25)
+**Built:**
+- An `LlmClient` interface with an Anthropic SDK adapter (`COPILOT_MODEL`, default Claude Haiku 5.5; key from `ANTHROPIC_API_KEY`, server-side only) and an agent loop capped by iterations, time and tokens.
+- Six tools with strict Zod schemas turned into JSON Schema, run by an executor that validates every call and checks the event is in the caller's club before calling the existing services.
+- `draftAnnouncement` that only drafts. Sending takes the organizer's Send button, which queues a `send-announcement` email job, sent once per order.
+- Conversations in MongoDB per club and user, and a `/dashboard/copilot` chat that shows tool results as tables and charts, with a per-user rate limit.
+
+**Key decision:** typed, server-checked tools rather than letting the model write queries, because authorization in a prompt is a request, not a rule, and a fixed tool set can't be talked into reading another club's data.
+**Verify:** `pnpm test`; with `ANTHROPIC_API_KEY` in `.env`, run `pnpm dev`, open `/dashboard/copilot` as `organizer@festpass.dev`, and ask the [example questions](#example-questions).
+**Next:** Day 28 adds security hardening, observability and CI.
 
 <!-- BUILD-LOG:END -->
 
