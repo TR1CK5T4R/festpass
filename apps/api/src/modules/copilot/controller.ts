@@ -1,5 +1,6 @@
 import type { CopilotMessageInput } from '@festpass/shared';
 import type { RequestHandler } from 'express';
+import { actorOf } from '../../lib/actor.js';
 import type { LlmClient } from './llm.js';
 import * as copilot from './service.js';
 
@@ -36,7 +37,7 @@ export const sendDraft: RequestHandler = async (req, res) => {
   res.json({
     conversation: await copilot.sendDraft(
       req.membership!.orgId,
-      req.user!.id,
+      actorOf(req),
       req.membership!.role,
       String(req.params.draftId),
       req.body as { conversationId: string; subject: string; body: string },

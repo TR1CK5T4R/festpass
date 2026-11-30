@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { AuditActor } from '@festpass/db/audit';
 import {
   eventWindowIssues,
   tierWindowIssues,
@@ -131,7 +132,7 @@ const statusChanged = () =>
   new ConflictError('INVALID_TRANSITION', 'The event status was changed by another request');
 
 /** DRAFT -> PUBLISHED. Needs at least one tier and a start time in the future. */
-export async function publishEvent(orgId: string, eventId: string) {
+export async function publishEvent(orgId: string, eventId: string, actor: AuditActor) {
   const event = await loadEvent(orgId, eventId);
   assertTransition(event.status, 'PUBLISHED');
   if (event.tiers.length === 0) {
@@ -144,7 +145,8 @@ export async function publishEvent(orgId: string, eventId: string) {
     );
   }
   // Guarded update: if a parallel request already published it, this one matches nothing.
-  if (!(await repo.transitionStatus(eventId, 'DRAFT', 'PUBLISHED'))) throw statusChanged();
+  if (!(await repo.transitionStatus(orgId, eventId, 'DRAFT', 'PUBLISHED', actor)))
+    throw statusChanged();
   // Also clears a cached 404 from anyone who opened the link while it was still a draft.
   await refreshPublicPages({ slug: event.slug, status: 'PUBLISHED' });
   // Redis learns each tier's stock before the first booking arrives.
@@ -153,13 +155,14 @@ export async function publishEvent(orgId: string, eventId: string) {
 }
 
 /** PUBLISHED -> CLOSED: stays visible publicly, but no longer bookable. */
-export async function closeEvent(orgId: string, eventId: string) {
+export async function closeEvent(orgId: string, eventId: string, actor: AuditActor) {
   const event = await loadEvent(orgId, eventId);
   assertTransition(event.status, 'CLOSED');
-  if (!(await repo.transitionStatus(eventId, 'PUBLISHED', 'CLOSED'))) throw statusChanged();
+  if (!(await repo.transitionStatus(orgId, eventId, 'PUBLISHED', 'CLOSED', actor)))
+    throw statusChanged();
   await refreshPublicPages({ slug: event.slug, status: 'CLOSED' });
   // After the commit: the sale and the booths are over, so each sponsor's report can be built now.
-  await queueSponsorReports(eventId);
+  await queueSponsorReports(eventId, actor.requestId);
   return getEvent(orgId, eventId);
 }
 

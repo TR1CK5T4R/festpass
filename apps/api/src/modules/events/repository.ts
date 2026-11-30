@@ -1,4 +1,5 @@
 import { prisma, Prisma } from '@festpass/db';
+import { recordAudit, type AuditActor } from '@festpass/db/audit';
 import type { EventStatus } from '@festpass/shared';
 import type { EventCursor } from '../../lib/cursor.js';
 
@@ -119,13 +120,31 @@ export function updateEvent(eventId: string, data: Prisma.EventUpdateInput) {
   return prisma.event.update({ where: { id: eventId }, data, select: eventSelect });
 }
 
-/** Guarded status change: matches nothing if another request changed the status first. */
-export async function transitionStatus(eventId: string, from: EventStatus, to: EventStatus) {
-  const { count } = await prisma.event.updateMany({
-    where: { id: eventId, status: from },
-    data: { status: to },
+/**
+ * Guarded publish or close: matches nothing if another request changed the status first. The audit
+ * record is written in the same transaction, so only the request that really changed it records it.
+ */
+export function transitionStatus(
+  orgId: string,
+  eventId: string,
+  from: EventStatus,
+  to: 'PUBLISHED' | 'CLOSED',
+  actor: AuditActor,
+) {
+  return prisma.$transaction(async (tx) => {
+    const { count } = await tx.event.updateMany({
+      where: { id: eventId, status: from },
+      data: { status: to },
+    });
+    if (count !== 1) return false;
+    await recordAudit(tx, actor, {
+      orgId,
+      action: to === 'PUBLISHED' ? 'event.published' : 'event.closed',
+      target: { type: 'event', id: eventId },
+      details: { from, to },
+    });
+    return true;
   });
-  return count === 1;
 }
 
 /** Null when a tier with this name already exists for the event. */

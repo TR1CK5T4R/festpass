@@ -253,8 +253,8 @@ describe('the last OWNER', () => {
     await addMember(orgId, b.id, 'OWNER');
 
     const results = await Promise.all([
-      changeMembership(orgId, b.id, 'MANAGER'),
-      changeMembership(orgId, a.id, 'MANAGER'),
+      changeMembership(orgId, b.id, 'MANAGER', { userId: a.id }),
+      changeMembership(orgId, a.id, 'MANAGER', { userId: b.id }),
     ]);
 
     expect(results.sort()).toEqual(['LAST_OWNER', 'OK']);

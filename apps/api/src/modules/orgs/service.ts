@@ -5,6 +5,7 @@ import type {
   OrgRole,
   OrgSummary,
 } from '@festpass/shared';
+import type { AuditActor } from '@festpass/db/audit';
 import { bodyFieldErrors, ConflictError, NotFoundError } from '../../lib/errors.js';
 import { slugify } from '../../lib/slug.js';
 import * as repo from './repository.js';
@@ -36,29 +37,34 @@ export async function getOrg(orgId: string, role: OrgRole) {
   return { org: { id: org.id, name: org.name, slug: org.slug, role }, members };
 }
 
-export async function addMember(orgId: string, input: AddMemberInput) {
+export async function addMember(orgId: string, input: AddMemberInput, actor: AuditActor) {
   const user = await repo.findUserIdByEmail(input.email);
   // Only owners reach this, and they need to know whether to ask the person to sign up first.
   if (!user)
     throw new NotFoundError('No FestPass account uses this email; ask them to sign up first');
-  const member = await repo.addMember(orgId, user.id, input.role);
+  const member = await repo.addMember(orgId, user.id, input.role, actor);
   if (!member) throw new ConflictError('ALREADY_MEMBER', 'This user is already a member');
   return { userId: user.id, role: member.role };
 }
 
-async function change(orgId: string, userId: string, role: OrgRole | null) {
-  const result = await repo.changeMembership(orgId, userId, role);
+async function change(orgId: string, userId: string, role: OrgRole | null, actor: AuditActor) {
+  const result = await repo.changeMembership(orgId, userId, role, actor);
   if (result === 'NOT_MEMBER') throw new NotFoundError('Member not found');
   if (result === 'LAST_OWNER') {
     throw new ConflictError('LAST_OWNER', 'An organization must keep at least one owner');
   }
 }
 
-export async function updateMemberRole(orgId: string, userId: string, role: OrgRole) {
-  await change(orgId, userId, role);
+export async function updateMemberRole(
+  orgId: string,
+  userId: string,
+  role: OrgRole,
+  actor: AuditActor,
+) {
+  await change(orgId, userId, role, actor);
   return { userId, role };
 }
 
-export function removeMember(orgId: string, userId: string) {
-  return change(orgId, userId, null);
+export function removeMember(orgId: string, userId: string, actor: AuditActor) {
+  return change(orgId, userId, null, actor);
 }

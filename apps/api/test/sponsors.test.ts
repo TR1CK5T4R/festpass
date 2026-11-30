@@ -374,18 +374,19 @@ describe('sponsor portal', () => {
 });
 
 describe('closing an event', () => {
-  it('queues one report job per sponsor, keyed by the sponsor', async () => {
+  it('queues one report job per sponsor, keyed by the sponsor, carrying the request ID', async () => {
     const { owner, orgId, eventId, sponsorId } = await setup();
     const add = vi.spyOn(reportsQueue, 'add').mockResolvedValue({} as never);
 
     const res = await request(app)
       .post(`/api/v1/orgs/${orgId}/events/${eventId}/close`)
-      .set(owner.auth);
+      .set(owner.auth)
+      .set('X-Request-Id', 'close-trace-1');
 
     expect(res.status).toBe(200);
     expect(add).toHaveBeenCalledWith(
       'send-sponsor-report',
-      { sponsorId, requestId: undefined },
+      { sponsorId, requestId: 'close-trace-1' },
       { jobId: `sponsor-report-${sponsorId}` },
     );
   });

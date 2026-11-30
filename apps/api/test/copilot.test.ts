@@ -386,11 +386,18 @@ describe('POST /orgs/:orgId/copilot/messages', () => {
       request(app)
         .post(`/api/v1/orgs/${orgId}/copilot/drafts/${draft.id}/send`)
         .set(owner.auth)
+        .set('X-Request-Id', 'send-1')
         .send({
           conversationId: asked.body.conversation.id,
           subject,
           body: 'Gates open at 9:30 sharp.',
         });
+    // Queuing fails the first time (Redis blip): the draft goes back to unsent and nothing is recorded.
+    add.mockRejectedValueOnce(new Error('redis down'));
+    const failed = await send('Gate times');
+    expect(failed.body.error.code).toBe('SEND_UNAVAILABLE');
+    expect(await prisma.auditLog.count({ where: { action: 'announcement.sent' } })).toBe(0);
+
     const sent = await send('Gate times');
     const again = await send('Gate times');
 
@@ -400,18 +407,29 @@ describe('POST /orgs/:orgId/copilot/messages', () => {
       subject: 'Gate times',
       body: 'Gates open at 9:30 sharp.',
     });
-    expect(add).toHaveBeenCalledTimes(1);
-    expect(add).toHaveBeenCalledWith(
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add).toHaveBeenLastCalledWith(
       'send-announcement',
       expect.objectContaining({
         eventId,
         draftId: draft.id,
         audience: 'ticket_holders',
         subject: 'Gate times',
+        requestId: 'send-1',
       }),
       { jobId: `announcement-${draft.id}` },
     );
     expect(again.body.error.code).toBe('ALREADY_SENT');
+    // One audit record for the one send that happened, naming who pressed Send.
+    const audit = await prisma.auditLog.findMany({ where: { action: 'announcement.sent' } });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      orgId,
+      actorUserId: owner.id,
+      targetId: draft.id,
+      requestId: 'send-1',
+      details: { eventId, audience: 'ticket_holders', recipientCount: 1, subject: 'Gate times' },
+    });
   });
 
   it('is for owners and managers; scanners get 403, strangers 404, and conversations stay private', async () => {

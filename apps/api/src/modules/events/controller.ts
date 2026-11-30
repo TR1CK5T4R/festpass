@@ -1,5 +1,6 @@
 import type { PublicEventsQuery } from '@festpass/shared';
 import type { Request, RequestHandler } from 'express';
+import { actorOf } from '../../lib/actor.js';
 import * as events from './service.js';
 
 // Route params are validated (UUIDs) and membership is checked by requireOrgPermission before these run.
@@ -30,12 +31,12 @@ export const update: RequestHandler = async (req, res) => {
 
 export const publish: RequestHandler = async (req, res) => {
   const { orgId, eventId } = ids(req);
-  res.json({ event: await events.publishEvent(orgId, eventId) });
+  res.json({ event: await events.publishEvent(orgId, eventId, actorOf(req)) });
 };
 
 export const close: RequestHandler = async (req, res) => {
   const { orgId, eventId } = ids(req);
-  res.json({ event: await events.closeEvent(orgId, eventId) });
+  res.json({ event: await events.closeEvent(orgId, eventId, actorOf(req)) });
 };
 
 export const createTier: RequestHandler = async (req, res) => {

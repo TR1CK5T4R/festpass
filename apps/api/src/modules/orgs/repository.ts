@@ -1,4 +1,5 @@
 import { prisma, Prisma } from '@festpass/db';
+import { recordAudit, type AuditActor } from '@festpass/db/audit';
 import type { OrgRole } from '@festpass/shared';
 
 const orgSelect = { id: true, name: true, slug: true } satisfies Prisma.OrganizationSelect;
@@ -53,9 +54,21 @@ export function findUserIdByEmail(email: string) {
 }
 
 /** Null if the user is already a member (primary key org_id + user_id). */
-export async function addMember(orgId: string, userId: string, role: OrgRole) {
+export async function addMember(orgId: string, userId: string, role: OrgRole, actor: AuditActor) {
   try {
-    return await prisma.orgMember.create({ data: { orgId, userId, role }, select: { role: true } });
+    return await prisma.$transaction(async (tx) => {
+      const member = await tx.orgMember.create({
+        data: { orgId, userId, role },
+        select: { role: true },
+      });
+      await recordAudit(tx, actor, {
+        orgId,
+        action: 'member.added',
+        target: { type: 'user', id: userId },
+        details: { role },
+      });
+      return member;
+    });
   } catch (err) {
     if (isUniqueViolation(err)) return null;
     throw err;
@@ -73,6 +86,7 @@ export function changeMembership(
   orgId: string,
   userId: string,
   newRole: OrgRole | null,
+  actor: AuditActor,
 ): Promise<MembershipChange> {
   return prisma.$transaction(async (tx) => {
     const owners = await tx.$queryRaw<{ user_id: string }[]>`
@@ -84,6 +98,12 @@ export function changeMembership(
 
     if (newRole === null) await tx.orgMember.delete({ where });
     else await tx.orgMember.update({ where, data: { role: newRole } });
+    await recordAudit(tx, actor, {
+      orgId,
+      action: newRole === null ? 'member.removed' : 'member.role_changed',
+      target: { type: 'user', id: userId },
+      details: { from: target.role, to: newRole },
+    });
     return 'OK';
   });
 }

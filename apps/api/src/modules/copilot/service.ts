@@ -1,4 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
+import { prisma } from '@festpass/db';
+import { recordAudit, type AuditActor } from '@festpass/db/audit';
 import { CopilotConversation } from '@festpass/mongo';
 import {
   can,
@@ -113,12 +115,13 @@ export async function ask(
  */
 export async function sendDraft(
   orgId: string,
-  userId: string,
+  actor: AuditActor & { userId: string },
   role: OrgRole,
   draftId: string,
   input: { conversationId: string; subject: string; body: string },
 ) {
   if (!can(role, 'event:update')) throw new ForbiddenError();
+  const { userId } = actor;
   const conversation = await loadConversation(orgId, userId, input.conversationId);
   const draft = conversation.drafts.find((d) => d.id === draftId);
   if (!draft) throw new NotFoundError('Draft not found');
@@ -153,6 +156,7 @@ export async function sendDraft(
           audience: draft.audience,
           subject: input.subject,
           body: input.body,
+          requestId: actor.requestId,
         },
         { jobId: `announcement-${draftId}` },
       ),
@@ -166,5 +170,18 @@ export async function sendDraft(
     );
     throw new AppError(503, 'SEND_UNAVAILABLE', 'Could not queue the email; try again in a moment');
   }
+  // After queuing, not before: if queuing fails the draft goes back to unsent and there is nothing to
+  // record. The draft lives in Mongo, so this can't share a transaction with the change itself.
+  await recordAudit(prisma, actor, {
+    orgId,
+    action: 'announcement.sent',
+    target: { type: 'announcement', id: draftId },
+    details: {
+      eventId: draft.eventId,
+      audience: draft.audience,
+      recipientCount: draft.recipientCount,
+      subject: input.subject,
+    },
+  });
   return getConversation(orgId, userId, input.conversationId);
 }
