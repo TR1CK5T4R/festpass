@@ -1,0 +1,20 @@
+# Allow-list: the image build only sees what the API and worker need. Anything not listed here (local
+# env files, editor files, the web app, build output) never reaches the Docker daemon.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!apps/api
+!apps/worker
+!packages
+
+# Inside those: rebuilt in the image, or not needed in it.
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/.env*
+**/test
+apps/api/scripts
+packages/db/scripts
+packages/db/src/generated
