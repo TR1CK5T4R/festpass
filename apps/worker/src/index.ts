@@ -93,7 +93,16 @@ const workers = Object.keys(queues).map((name) => {
   const worker = new Worker(name, (job) => processJob(job, deps), { connection });
   // Failed jobs are retried with backoff (createQueue) and kept in Bull Board once attempts run out.
   worker.on('failed', (job, err) =>
-    logger.error({ job: job?.id, name: job?.name, attempt: job?.attemptsMade, err }, 'job failed'),
+    logger.error(
+      {
+        job: job?.id,
+        name: job?.name,
+        attempt: job?.attemptsMade,
+        requestId: (job?.data as { requestId?: string } | undefined)?.requestId,
+        err,
+      },
+      'job failed',
+    ),
   );
   return worker;
 });

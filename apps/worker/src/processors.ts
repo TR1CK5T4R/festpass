@@ -115,12 +115,9 @@ export async function expireOrder(data: unknown, deps: WorkerDeps) {
   const hold = await releaseHold(orderId, 'EXPIRED');
   if (hold) {
     await releaseInRedis(deps, hold);
-    deps.log.info({ orderId, requestId, items: hold.items }, 'hold expired, tickets back on sale');
+    deps.log.info({ orderId, items: hold.items }, 'hold expired, tickets back on sale');
   } else {
-    deps.log.debug(
-      { orderId, requestId },
-      'hold already ended (paid, cancelled or expired), nothing to do',
-    );
+    deps.log.debug({ orderId }, 'hold already ended (paid, cancelled or expired), nothing to do');
   }
   if ((await orderStatus(orderId)) === 'EXPIRED')
     await queueEmail(deps, JOBS.sendOrderExpired, orderId, requestId);
@@ -157,11 +154,11 @@ export async function refundPayment(data: unknown, deps: WorkerDeps) {
   let refunded = false;
   if (payment?.status === 'refund_pending') {
     await need(deps, 'refunds').refund(payment.razorpayPaymentId); // network call, outside any transaction
-    await markPaymentRefunded(paymentId);
-    deps.log.info({ paymentId, orderId: payment.orderId, requestId }, 'payment refunded');
+    await markPaymentRefunded(paymentId, requestId);
+    deps.log.info({ paymentId, orderId: payment.orderId }, 'payment refunded');
     refunded = true;
   } else {
-    deps.log.debug({ paymentId, requestId }, 'payment is not waiting for a refund, nothing to do');
+    deps.log.debug({ paymentId }, 'payment is not waiting for a refund, nothing to do');
   }
   if (payment && (refunded || payment.status === 'refunded')) {
     await queueEmail(deps, JOBS.sendRefundIssued, payment.orderId, requestId);
@@ -174,8 +171,7 @@ export async function issueOrderTickets(data: unknown, deps: WorkerDeps) {
   const { orderId, requestId } = issueTicketsJobSchema.parse(data);
   const result = await issueTickets(orderId);
   if (!result) throw new Error(`order ${orderId} not found`);
-  if (result.issued > 0)
-    deps.log.info({ orderId, requestId, issued: result.issued }, 'tickets issued');
+  if (result.issued > 0) deps.log.info({ orderId, issued: result.issued }, 'tickets issued');
   else deps.log.debug({ orderId, status: result.status }, 'no tickets to issue');
   if (result.status === 'TICKETED') await queueEmail(deps, JOBS.sendTickets, orderId, requestId);
   return result;
@@ -262,7 +258,7 @@ async function sendOnce(
   deps: WorkerDeps,
   compose: (order: OrderForEmail) => Promise<EmailMessage | null>,
 ) {
-  const { orderId, requestId } = orderEmailJobSchema.parse(data);
+  const { orderId } = orderEmailJobSchema.parse(data);
   if (!(await claimEmail(orderId, template))) {
     deps.log.debug({ orderId, template }, 'email already sent (or being sent), skipping');
     return { sent: false };
@@ -276,7 +272,7 @@ async function sendOnce(
     }
     await need(deps, 'email').send(message);
     await markEmailSent(orderId, template);
-    deps.log.info({ orderId, template, requestId }, 'email sent');
+    deps.log.info({ orderId, template }, 'email sent');
     return { sent: true };
   } catch (err) {
     await releaseEmailClaim(orderId, template);
@@ -384,7 +380,7 @@ export function sendRefundIssued(data: unknown, deps: WorkerDeps) {
  * recipient is claimed in sponsor_report_log before sending and marked after, so they get it once.
  */
 export async function sendSponsorReport(data: unknown, deps: WorkerDeps) {
-  const { sponsorId, requestId } = sponsorReportJobSchema.parse(data);
+  const { sponsorId } = sponsorReportJobSchema.parse(data);
   const sponsor = await findSponsorForReport(sponsorId);
   // The numbers are only final once the event is over; a job queued by mistake does nothing.
   if (!sponsor || sponsor.event.status !== 'CLOSED') return { sent: 0 };
@@ -435,7 +431,7 @@ export async function sendSponsorReport(data: unknown, deps: WorkerDeps) {
     for (const user of claimed.slice(sent)) await releaseSponsorReportClaim(sponsorId, user.id);
     throw err;
   }
-  deps.log.info({ sponsorId, requestId, sent }, 'sponsor report sent');
+  deps.log.info({ sponsorId, sent }, 'sponsor report sent');
   return { sent };
 }
 
@@ -445,8 +441,7 @@ export async function sendSponsorReport(data: unknown, deps: WorkerDeps) {
  * order and draft, so a retry (or a second run) skips everyone already sent to and finishes the rest.
  */
 export async function sendAnnouncement(data: unknown, deps: WorkerDeps) {
-  const { eventId, draftId, audience, subject, body, requestId } =
-    announcementJobSchema.parse(data);
+  const { eventId, draftId, audience, subject, body } = announcementJobSchema.parse(data);
   const key = `announcement:${draftId}`;
   const recipients = await findAnnouncementRecipients(eventId, audience);
   const event = await prisma.event.findUnique({ where: { id: eventId }, select: { title: true } });
@@ -466,18 +461,23 @@ export async function sendAnnouncement(data: unknown, deps: WorkerDeps) {
       throw err;
     }
   }
-  deps.log.info(
-    { eventId, draftId, requestId, sent, recipients: recipients.length },
-    'announcement sent',
-  );
+  deps.log.info({ eventId, draftId, sent, recipients: recipients.length }, 'announcement sent');
   return { sent };
 }
 
 /** Routes a job to its processor by name. */
 export function processJob(job: Job, deps: WorkerDeps) {
+  // Every line a job logs carries the ID of the HTTP request that queued it (passed along to the jobs
+  // it queues in turn), so one booking can be followed from the API's log lines through the worker's.
+  const requestId = (job.data as { requestId?: unknown } | undefined)?.requestId;
   const jobDeps = {
     ...deps,
-    log: deps.log.child({ job: job.id, name: job.name, attempt: job.attemptsMade + 1 }),
+    log: deps.log.child({
+      job: job.id,
+      name: job.name,
+      attempt: job.attemptsMade + 1,
+      ...(typeof requestId === 'string' && { requestId }),
+    }),
   };
   switch (job.name) {
     case JOBS.expireOrder:
