@@ -23,7 +23,7 @@ import { releaseInRedis, reserveInRedis, withTimeout, type GateItem } from './ga
 import { syncInventory } from './inventory.js';
 import * as repo from './repository.js';
 import { announceChange } from '../../sockets/availability.js';
-import { bookingStats } from './stats.js';
+import { bookingGate, bookingOutcomes } from './stats.js';
 
 const keyReused = () =>
   new AppError(
@@ -151,18 +151,18 @@ export async function createOrder(
   //    the gate exists to avoid): nothing was booked, so a retry simply asks again.
   const gate = await reserveInRedis(eventId, userId, idempotencyKey, gateItems);
   if (gate.kind === 'sold-out' || gate.kind === 'over-limit') {
-    bookingStats.rejectedAtGate++;
+    bookingOutcomes.inc({ outcome: 'rejected_gate' });
     const tier = tiers.get(gate.tierId)!;
     const refusal = gate.kind === 'sold-out' ? soldOut(tier) : perUserLimit(tier, gate.held);
     throw new ConflictError(refusal.code, refusal.message, refusal.details);
   }
-  if (gate.kind === 'skipped') bookingStats.gateSkipped++;
+  if (gate.kind === 'skipped') bookingGate.inc({ event: 'skipped' });
 
   // 2. Postgres decides (Day 11). 3. Compensation: if Redis took stock for an order Postgres didn't
   //    book (refused, a replay, or an error), give it back so Redis doesn't drift low.
   const compensate = async () => {
     if (gate.kind !== 'passed') return;
-    bookingStats.compensated++;
+    bookingGate.inc({ event: 'compensated' });
     await releaseInRedis(eventId, userId, gateItems);
   };
   let result;
@@ -186,13 +186,13 @@ export async function createOrder(
     void syncInventory(eventId);
   if (result === 'key-reused') throw keyReused();
   if (result.outcome === 'booked') {
-    bookingStats.booked++;
+    bookingOutcomes.inc({ outcome: 'booked' });
     if (result.answer.status === 201) {
       await scheduleExpiry(result.answer.body.order, requestId);
       announceChange(eventId);
     }
   }
-  if (result.outcome === 'rejected') bookingStats.rejectedAtPostgres++;
+  if (result.outcome === 'rejected') bookingOutcomes.inc({ outcome: 'rejected_postgres' });
   return { answer: result.answer, replayed: result.outcome === 'replayed' };
 }
 

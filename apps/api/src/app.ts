@@ -1,8 +1,10 @@
 import compression from 'compression';
-import express from 'express';
+import express, { type RequestHandler } from 'express';
+import helmet from 'helmet';
 import { env } from './config/env.js';
 import { cors } from './middleware/cors.js';
 import { errorHandler, notFound } from './middleware/error-handler.js';
+import { httpMetrics, metricsEndpoint } from './lib/metrics.js';
 import type { Limit } from './lib/rate-limit.js';
 import { requestLogger } from './middleware/request-logger.js';
 import { authRoutes } from './modules/auth/routes.js';
@@ -35,6 +37,8 @@ export interface AppDeps {
   rateLimits?: Partial<RateLimits>;
   /** Tests pass a scripted model; null switches the copilot off. Default: Anthropic if a key is set. */
   llm?: LlmClient | null;
+  /** Tests pass a token to reach /metrics; null turns it off. Default: METRICS_TOKEN. */
+  metricsToken?: string | null;
 }
 
 export interface RateLimits {
@@ -45,6 +49,10 @@ export interface RateLimits {
   queueJoin: Limit;
   copilot: Limit;
 }
+
+// JSON never needs to load scripts, styles or frames, so nothing is allowed. If a response were ever
+// rendered as a page (say, an error echoing user input), the browser would run nothing in it.
+const API_CSP = { defaultSrc: ["'none'"], frameAncestors: ["'none'"] };
 
 const defaultLlm = () =>
   env.ANTHROPIC_API_KEY
@@ -57,6 +65,7 @@ export function createApp({
   readinessChecks = defaultReadinessChecks,
   rateLimits,
   llm = defaultLlm(),
+  metricsToken = env.METRICS_TOKEN,
 }: AppDeps = {}) {
   const limits: RateLimits = {
     login: env.RATE_LIMIT_LOGIN,
@@ -70,37 +79,58 @@ export function createApp({
   const app = express();
   app.disable('x-powered-by');
 
-  // First, so every later log line and error response carries the request ID.
+  // Security headers on every response, errors included. The API only returns JSON, so its content
+  // policy allows nothing at all; Bull Board (an HTML app) gets its own in mount() below.
+  app.use(helmet({ contentSecurityPolicy: { useDefaults: false, directives: API_CSP } }));
+  // First after the headers, so every later log line and error response carries the request ID.
   app.use(requestLogger);
+  // Before the latency histogram, so Prometheus scraping every few seconds doesn't count itself.
+  app.get('/metrics', metricsEndpoint(metricsToken ?? undefined));
+  app.use(httpMetrics);
   app.use(cors(env.WEB_ORIGINS));
   // gzip or brotli for responses over 1 KB when the client accepts it; event lists shrink several times over.
   app.use(compression());
-  // Webhooks first: they need the raw body, which express.json() below would consume.
-  app.use('/api/v1/webhooks', webhookRoutes());
-  app.use(express.json());
 
-  app.use('/api/v1/health', healthRoutes(readinessChecks));
-  app.use('/api/v1/auth', authRoutes(limits));
-  app.use('/api/v1/orgs/:orgId/copilot', copilotRoutes(limits.copilot, llm));
-  app.use('/api/v1/orgs/:orgId/events/:eventId/analytics', analyticsRoutes());
-  app.use('/api/v1/orgs/:orgId/events/:eventId/sponsors', orgSponsorRoutes());
-  app.use('/api/v1/orgs/:orgId/events', orgEventRoutes());
-  app.use('/api/v1/orgs', orgRoutes());
-  app.use('/api/v1/events/:eventId/orders', orderRoutes(limits.orders));
-  app.use('/api/v1/events/:eventId/queue', queueRoutes(limits.queueJoin));
-  app.use('/api/v1/events/:eventId/checkins', checkinRoutes());
-  app.use('/api/v1/events/:eventId/booths', eventBoothRoutes());
-  app.use('/api/v1/booths', boothRoutes());
-  app.use('/api/v1/sponsors', sponsorPortalRoutes());
-  app.use('/api/v1/orders', orderActionRoutes());
-  app.use('/api/v1/orders', paymentRoutes());
-  app.use('/api/v1/orders', orderTicketRoutes());
-  app.use('/api/v1/me/tickets', myTicketRoutes());
-  app.use('/api/v1/tickets', ticketRoutes());
-  app.use('/api/v1/admin', adminApiRoutes());
-  app.use('/admin/queues', queueDashboard());
-  app.use('/api/v1/events', publicEventRoutes());
-  app.use('/api/v1/uploads', uploadRoutes(limits.presign));
+  // Each router records the pattern it is mounted at, so the latency histogram is labelled
+  // "/api/v1/orders/:orderId" rather than one label per real order ID.
+  const mount = (path: string, ...handlers: RequestHandler[]) =>
+    app.use(
+      path,
+      (_req, res, next) => {
+        res.locals.mountPath = path;
+        next();
+      },
+      ...handlers,
+    );
+
+  // Webhooks first: they need the raw body, which express.json() below would consume.
+  mount('/api/v1/webhooks', webhookRoutes());
+  // The largest legitimate body is an offline scanner's batch (200 scans of up to 1,000-character QR
+  // codes, about 220 KB). Anything bigger is refused with 413 before it is parsed.
+  app.use(express.json({ limit: '256kb' }));
+
+  mount('/api/v1/health', healthRoutes(readinessChecks));
+  mount('/api/v1/auth', authRoutes(limits));
+  mount('/api/v1/orgs/:orgId/copilot', copilotRoutes(limits.copilot, llm));
+  mount('/api/v1/orgs/:orgId/events/:eventId/analytics', analyticsRoutes());
+  mount('/api/v1/orgs/:orgId/events/:eventId/sponsors', orgSponsorRoutes());
+  mount('/api/v1/orgs/:orgId/events', orgEventRoutes());
+  mount('/api/v1/orgs', orgRoutes());
+  mount('/api/v1/events/:eventId/orders', orderRoutes(limits.orders));
+  mount('/api/v1/events/:eventId/queue', queueRoutes(limits.queueJoin));
+  mount('/api/v1/events/:eventId/checkins', checkinRoutes());
+  mount('/api/v1/events/:eventId/booths', eventBoothRoutes());
+  mount('/api/v1/booths', boothRoutes());
+  mount('/api/v1/sponsors', sponsorPortalRoutes());
+  mount('/api/v1/orders', orderActionRoutes());
+  mount('/api/v1/orders', paymentRoutes());
+  mount('/api/v1/orders', orderTicketRoutes());
+  mount('/api/v1/me/tickets', myTicketRoutes());
+  mount('/api/v1/tickets', ticketRoutes());
+  mount('/api/v1/admin', adminApiRoutes());
+  mount('/admin/queues', helmet.contentSecurityPolicy(), queueDashboard());
+  mount('/api/v1/events', publicEventRoutes());
+  mount('/api/v1/uploads', uploadRoutes(limits.presign));
 
   // Last: unmatched routes become a 404, then every error is rendered in the standard shape.
   app.use(notFound);

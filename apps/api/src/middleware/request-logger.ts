@@ -16,6 +16,8 @@ export const requestLogger = pinoHttp({
     res.setHeader('X-Request-Id', id);
     return id;
   },
+  // Prometheus scrapes every few seconds; a log line per scrape would drown out real traffic.
+  autoLogging: { ignore: (req) => req.url === '/metrics' },
   customLogLevel(_req, res, err) {
     if (err || res.statusCode >= 500) return 'error';
     if (res.statusCode >= 400) return 'warn';

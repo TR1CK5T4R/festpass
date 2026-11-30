@@ -4,7 +4,6 @@ import { createApp } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
 import { gateRedis, redis } from './lib/redis.js';
-import { logBookingStatsEvery } from './modules/orders/stats.js';
 import { attachSockets } from './sockets/index.js';
 
 // Mongoose needs an explicit first connect; Prisma and ioredis connect on first use.
@@ -21,8 +20,6 @@ const server = createApp().listen(env.API_PORT, () => {
 });
 
 const sockets = attachSockets(server);
-
-logBookingStatsEvery(60_000);
 
 let shuttingDown = false;
 

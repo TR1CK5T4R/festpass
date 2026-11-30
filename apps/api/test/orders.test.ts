@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { env } from '../src/config/env.js';
 import { ordersQueue } from '../src/lib/queues.js';
 import { gateRedis } from '../src/lib/redis.js';
-import { bookingStats } from '../src/modules/orders/stats.js';
+import { bookingCounts } from '../src/modules/orders/stats.js';
 import {
   app,
   book,
@@ -76,7 +76,7 @@ describe.each(REDIS_MODES)('with redis %s', (mode) => {
     it('200 buyers, 10 tickets: exactly 10 orders, 190 SOLD_OUT, sold_count 10', async () => {
       const { eventId, tierIds } = await saleEvent([{ name: 'Regular', capacity: 10 }]);
       const buyers = await makeUsers(200);
-      const before = { ...bookingStats };
+      const before = await bookingCounts();
 
       const responses = await Promise.all(
         buyers.map((buyer) => book(buyer, eventId, [{ tierId: tierIds[0]!, qty: 1 }])),
@@ -86,7 +86,8 @@ describe.each(REDIS_MODES)('with redis %s', (mode) => {
       expect(await soldCount(tierIds[0]!)).toBe(10);
       expect(await prisma.order.count({ where: { status: 'PENDING' } })).toBe(10);
       // Where the 190 refusals came from: Redis when it works, Postgres when it doesn't.
-      const delta = (k: keyof typeof bookingStats) => bookingStats[k] - before[k];
+      const after = await bookingCounts();
+      const delta = (k: keyof typeof after) => after[k] - before[k];
       if (mode === 'working') {
         expect([delta('rejectedAtGate'), delta('rejectedAtPostgres')]).toEqual([190, 0]);
       } else {
@@ -355,12 +356,12 @@ describe('redis gate', () => {
     // Postgres is sold out but Redis hasn't heard yet (drift): the gate says yes, Postgres says no.
     await prisma.ticketTier.update({ where: { id: tierId }, data: { soldCount: 10 } });
     const buyer = await makeUser();
-    const before = bookingStats.compensated;
+    const before = (await bookingCounts()).compensated;
 
     const res = await book(buyer, eventId, [{ tierId, qty: 2 }]);
 
     expect(res.body.error.code).toBe('SOLD_OUT');
-    expect(bookingStats.compensated - before).toBe(1);
+    expect((await bookingCounts()).compensated - before).toBe(1);
     expect(await stock(tierId)).toBe('10'); // took 2, gave 2 back
     expect(await gateRedis.exists(redisKeys.userHeld(eventId, buyer.id, tierId))).toBe(0);
   });
@@ -420,7 +421,7 @@ describe('redis gate', () => {
     const { eventId, tierIds } = await saleEvent([{ name: 'Regular', capacity: 3 }]);
     const tierId = tierIds[0]!;
     const buyers = await makeUsers(6);
-    const before = { ...bookingStats };
+    const before = await bookingCounts();
     env.BOOKING_GATE = 'off';
     try {
       const answers = await Promise.all(buyers.map((b) => book(b, eventId, [{ tierId, qty: 1 }])));
@@ -430,9 +431,10 @@ describe('redis gate', () => {
     } finally {
       env.BOOKING_GATE = 'on';
     }
-    expect(bookingStats.gateSkipped - before.gateSkipped).toBe(6);
-    expect(bookingStats.rejectedAtGate - before.rejectedAtGate).toBe(0);
-    expect(bookingStats.rejectedAtPostgres - before.rejectedAtPostgres).toBe(3);
+    const after = await bookingCounts();
+    expect(after.gateSkipped - before.gateSkipped).toBe(6);
+    expect(after.rejectedAtGate - before.rejectedAtGate).toBe(0);
+    expect(after.rejectedAtPostgres - before.rejectedAtPostgres).toBe(3);
     expect(await stock(tierId)).toBe('3'); // the gate never touched its stock
   });
 });
