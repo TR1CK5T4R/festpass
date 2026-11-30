@@ -349,3 +349,22 @@ model SponsorReportLog {
   @@unique([sponsorId, userId])
   @@map("sponsor_report_log")
 }
+
+// Who did what to something sensitive: member and role changes, publish and close, refunds, copilot
+// sends. Append-only: a trigger in the migration refuses UPDATE and DELETE. No foreign keys on purpose,
+// so a record outlives the user, club or order it describes. actor_user_id is null for system actions
+// (a refund the worker issued).
+model AuditLog {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId       String?  @map("org_id") @db.Uuid
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  action      String
+  targetType  String   @map("target_type")
+  targetId    String   @map("target_id")
+  details     Json     @default("{}")
+  requestId   String?  @map("request_id")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([orgId, createdAt(sort: Desc)])
+  @@map("audit_log")
+}

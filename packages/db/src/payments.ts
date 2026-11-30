@@ -1,4 +1,5 @@
 import { Prisma, prisma } from './index.js';
+import { recordAudit } from './audit.js';
 import { transition, type OrderStatus } from './order-state.js';
 
 // What a captured payment does to its order, in one transaction. Webhooks are delivered at least
@@ -109,14 +110,29 @@ export async function findPendingRefunds(orderId: string): Promise<string[]> {
  * moves it to REFUNDED. A refund of a second payment on a paid order, or of a cancelled order, leaves
  * the order as it is. Guarded, so a job that runs twice does this once.
  */
-export async function markPaymentRefunded(paymentId: string): Promise<boolean> {
+export async function markPaymentRefunded(paymentId: string, requestId?: string): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
-    const [payment] = await tx.$queryRaw<{ order_id: string }[]>`
-      UPDATE payments SET status = 'refunded'
-      WHERE id = ${paymentId}::uuid AND status = 'refund_pending'
-      RETURNING order_id`;
+    const [payment] = await tx.$queryRaw<
+      { order_id: string; org_id: string; amount_paise: number }[]
+    >`
+      UPDATE payments p SET status = 'refunded'
+      FROM orders o JOIN events e ON e.id = o.event_id
+      WHERE p.id = ${paymentId}::uuid AND p.status = 'refund_pending' AND o.id = p.order_id
+      RETURNING p.order_id, e.org_id, o.amount_paise`;
     if (!payment) return false;
     await transition(tx, payment.order_id, 'EXPIRED', 'REFUNDED'); // no-op unless the order is EXPIRED
+    // The worker issued it, so no user is the actor. Inside the guarded transaction: a job that runs
+    // twice refunds once and records once.
+    await recordAudit(
+      tx,
+      { userId: null, requestId },
+      {
+        orgId: payment.org_id,
+        action: 'payment.refunded',
+        target: { type: 'payment', id: paymentId },
+        details: { orderId: payment.order_id, amountPaise: payment.amount_paise },
+      },
+    );
     return true;
   });
 }

@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "exports": {
     ".": {
       "development": "./src/index.ts",
@@ -58,6 +61,11 @@
       "development": "./src/announcements.ts",
       "types": "./dist/announcements.d.ts",
       "default": "./dist/announcements.js"
+    },
+    "./audit": {
+      "development": "./src/audit.ts",
+      "types": "./dist/audit.d.ts",
+      "default": "./dist/audit.js"
     }
   },
   "scripts": {
