@@ -2,7 +2,7 @@
 
 > Flash-sale-safe ticketing and entry for college fests. Built to stay correct when thousands of students hit "Book" at the same second.
 
-<!-- CI badge goes here on Day 28 -->
+[![CI](https://github.com/TR1CK5T4R/festpass/actions/workflows/ci.yml/badge.svg)](https://github.com/TR1CK5T4R/festpass/actions/workflows/ci.yml)
 
 **Status:** in development. See the [30-day progress](#30-day-progress) tracker and the [build log](#build-log).
 
@@ -65,7 +65,7 @@ As Sponsorship Coordinator at MAIT's Alumni Cell, I watched fest registrations r
 | Caching and load-tested performance | Done: cached public reads, compression and measured indexes (Day 23); k6 flash-sale and browse load tests with zero oversells (Day 24), see [Load test results](#load-test-results) |
 | Organizer analytics, sponsor booth analytics and reports | Done: organizer analytics on the event page (Day 25); booth-mode scanning, a sponsor portal with aggregates only, and an emailed PDF report when the event closes (Day 26) |
 | AI organizer copilot with permission-scoped tools | Done (Day 27): six typed, club-scoped tools, drafts that only an organizer can send, and a dashboard chat; needs `ANTHROPIC_API_KEY` (not yet run against the real model) |
-| Security hardening, observability and CI | Planned (Day 28) |
+| Security hardening, observability and CI | Done (Day 28): security headers, body limits, an append-only audit log, request IDs traced into jobs, Prometheus metrics, Docker images and CI on every push; see [Security](#security) and [Observability](#observability) |
 | Live deployment | Planned (Day 29) |
 
 ## Architecture
@@ -129,13 +129,13 @@ The [frontend README](apps/web/README.md) covers every screen, how pages are ren
 | Layer | Technology |
 |---|---|
 | Web | Next.js 16.4 (App Router), React 19.3, TypeScript 6.0, Tailwind CSS 4.3, react-hook-form 7.91 with the shared Zod schemas |
-| API | Node.js 22, Express 5.3, Zod 4.6, pino 10.4 + pino-http 11, compression 1.8, bcrypt 6, jsonwebtoken 9, Socket.IO 4.8 with `@socket.io/redis-adapter`, `@anthropic-ai/sdk` 1.7 (copilot) |
+| API | Node.js 22, Express 5.3, Zod 4.6, pino 10.4 + pino-http 11, compression 1.8, bcrypt 6, jsonwebtoken 9, Socket.IO 4.8 with `@socket.io/redis-adapter`, `@anthropic-ai/sdk` 1.7 (copilot), helmet 8.3, prom-client 15.1 |
 | Jobs | BullMQ worker |
 | Data | PostgreSQL 16 (Prisma 7.10 + raw SQL), MongoDB 7 (Mongoose 9.11), Redis 7 (ioredis 6.0) |
 | Storage and email | S3-compatible storage via AWS SDK v3 (SeaweedFS 4.50 locally, Cloudflare R2 in production), SendGrid dynamic templates |
 | Payments | Razorpay (test mode) |
 | Testing | Vitest 5.0, Supertest 7.3, k6 2.3 (in Docker) |
-| CI/CD | GitHub Actions, Docker |
+| CI/CD | GitHub Actions (lint, types, tests with service containers, build, audit, Docker builds), multi-stage Docker images on `node:22-alpine` |
 | Tooling | pnpm 12 workspaces, ESLint 9 + typescript-eslint 8, Prettier 3 |
 
 Versions are the ones installed so far; rows without a version arrive on later days. TypeScript is pinned to 6.0 because typescript-eslint does not support TypeScript 7 yet, and ESLint stays on 9 because the plugins inside `eslint-config-next` do not support ESLint 10 yet.
@@ -728,6 +728,65 @@ These are the questions the tools are built to answer, about the seeded event (M
 **Planned:**
 
 
+## Security
+
+What protects the API, and where it lives (Day 28).
+
+- **Security headers** (helmet, `apps/api/src/app.ts`) on every response, errors included:
+  - `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`. The API only returns JSON, so if a response were ever rendered as a page, it could load and run nothing. Bull Board at `/admin/queues` is an HTML app and gets helmet's default policy instead: scripts, styles and requests only from the API's own origin. It was checked in a real browser: the board loads with no policy errors.
+  - `Strict-Transport-Security`: once a browser has reached the API over HTTPS, it refuses plain HTTP to it for a year, so the connection can't be downgraded on a shared Wi-Fi.
+  - `X-Content-Type-Options: nosniff`: the browser never treats a JSON response as a script or a page because its content "looks like" one.
+  - `X-Frame-Options: SAMEORIGIN` (and `frame-ancestors`): another site can't put the API in a frame to trick clicks (clickjacking). `X-Powered-By` is removed.
+- **CORS allow-list** (`middleware/cors.ts`): only origins listed in `WEB_ORIGINS` get CORS headers (with credentials, never `*`). Other sites' pages can't read our responses.
+- **Body size limits:** JSON bodies up to 256 KB, because the largest real body is an offline scanner's batch of 200 scans (about 220 KB). Webhooks are limited to 1 MB. A bigger body gets `413` before it is parsed.
+- **Cookies:** the refresh cookie is `HttpOnly`, `SameSite=Lax`, `Secure` in production and sent only to `/api/v1/auth`. The admin cookie has the same flags and is sent only to `/admin`.
+- **Validation everywhere:** every route that reads params, a query or a body validates it with a Zod schema from `packages/shared` before the controller runs (`validate()`). The routes without one take no input. Webhooks are verified on the raw body first, then validated.
+- **No internals in errors:** outside `NODE_ENV=development`, an unexpected error returns `500 INTERNAL_ERROR` with a generic message. The stack goes only to the logs, tagged with the request ID.
+- **Secrets only from the environment:** every secret is read from env and validated at startup (`config/env.ts`). None is in the code, the Docker images (`.dockerignore` is an allow-list, so `.env` never reaches the build) or CI (CI uses throwaway test values). Logs redact `Authorization`, cookies and admission tokens.
+- **Dependencies:** `pnpm audit` was reviewed on Day 28 and found two advisories, neither of them reachable:
+  - `minimatch` (moderate, slow matching on crafted glob patterns): only inside ESLint plugins (development tooling), which only ever see our own config globs.
+  - `deepmerge` (low, prototype pollution, no fixed version released): inside `@sendgrid/mail`, which merges objects we build with fixed keys, never keys an attacker chooses.
+
+  CI fails on any high or critical advisory in production dependencies (`pnpm audit --prod --audit-level high`).
+
+### Audit log
+
+`audit_log` (Postgres) records who did something sensitive, to what, and through which request:
+
+| Action | When | Details |
+|---|---|---|
+| `member.added`, `member.role_changed`, `member.removed` | An owner manages the club's members | the role, or `from` and `to` |
+| `event.published`, `event.closed` | An organizer publishes or closes an event | `from`, `to` |
+| `payment.refunded` | The worker has refunded a payment (the actor is the system, `actor_user_id` null) | `orderId`, `amountPaise` |
+| `announcement.sent` | An organizer pressed Send on a copilot draft | `eventId`, `audience`, `recipientCount`, `subject` |
+
+- **Same transaction as the change:** `recordAudit(tx, actor, entry)` (`packages/db/src/audit.ts`) is called with the transaction that makes the change. A change can't happen without its record, and a rolled-back change leaves none. The changes are guarded updates, so a double click or a retried job records once. Copilot sends are the one exception: the draft lives in MongoDB, so its record is written right after the email job is queued.
+- **Append-only:** a trigger refuses `UPDATE` and `DELETE` on `audit_log`, so a bug or a hand-run query can't rewrite history. There are no foreign keys on purpose, so a record outlives the user, club or order it names.
+- **Reading it:** there is no screen yet. `SELECT action, actor_user_id, target_id, details, request_id, created_at FROM audit_log WHERE org_id = '<club id>' ORDER BY created_at DESC;`
+
+## Observability
+
+- **Logs:** pino writes JSON, one line per request, with its request ID. The ID is taken from `X-Request-Id` when it is safe (1–64 letters, digits, `_` or `-`), or is a new UUID otherwise. It is sent back in the `X-Request-Id` header and in every error body.
+- **Request IDs follow the work into the worker.** Every job the API queues carries the `requestId` of the request that queued it, and jobs that queue more jobs pass it on. The worker binds it to each job's logger (`processJob()` in `apps/worker/src/processors.ts`), so every line a job writes carries it, and so does its "job failed" line. Following one booking:
+  1. `POST /events/:eventId/orders` with request ID A. Its `expire-order` job (and the "hold expired" email, if it comes to that) logs with A.
+  2. Razorpay's payment webhook gets request ID B. Then `issue-tickets` and `send-tickets` (or `refund-payment` and `send-refund-issued`) log with B, and a refund's audit record stores B.
+
+  Every line about an order also has its `orderId`, which links A and B. Checked by hand on Day 28: one booking sent with `X-Request-Id: trace-demo-1`, then `pnpm webhook:simulate`. The API logged the booking under `trace-demo-1`, and the worker's `tickets issued` and `email sent` lines carried the webhook's request ID.
+- **Metrics:** `GET /metrics` serves Prometheus' text format to whoever sends `Authorization: Bearer <METRICS_TOKEN>`. Without `METRICS_TOKEN` the route doesn't exist (404). Metrics show traffic and internals, so they are never public.
+
+  | Metric | Type | Labels | Shows |
+  |---|---|---|---|
+  | `http_request_duration_seconds` | histogram | `method`, `route`, `status_code` | Latency per endpoint (buckets from 5 ms to 5 s) |
+  | `festpass_booking_outcomes_total` | counter | `outcome`: `booked`, `rejected_gate`, `rejected_postgres` | Whether the Redis gate is absorbing a sale's crowd (most refusals should be `rejected_gate`) |
+  | `festpass_booking_gate_total` | counter | `event`: `skipped`, `compensated` | The gate skipped (Redis down or no stock key yet), or stock given back after Postgres refused |
+  | `festpass_queue_jobs` | gauge | `queue`, `state`: `waiting`, `active`, `delayed`, `failed` | Queue depth, read from Redis when Prometheus scrapes. A growing `waiting` count means the worker is behind or down |
+  | `process_*`, `nodejs_*` | Node defaults | | CPU, memory, event-loop lag, garbage collection |
+
+  - `route` is the route pattern (`/api/v1/orders/:orderId`), never the raw URL: one series per order ID would grow without limit and take Prometheus down. Requests that match no route share one `unmatched` label, so junk URLs can't create series.
+  - If Redis doesn't answer within 1 s, that scrape skips the queue gauge and still returns everything else.
+  - The numbers are per process. With several API instances, Prometheus scrapes each one and adds them up.
+  - Example: 95th-percentile booking latency over 5 minutes is `histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{route="/api/v1/events/:eventId/orders"}[5m])))`.
+
 ## Roles and permissions
 
 A college club is an **organization**; each member has one role in it. The matrix is data in `packages/shared/src/permissions.ts`, so the API (which enforces it) and the web app (which uses it to hide buttons) read the same table.
@@ -807,6 +866,7 @@ erDiagram
 
 - **Orders vs tickets:** an order is a purchase (amount, hold expiry, payment status). A ticket is one entry right (QR code, owner, check-in). An order for 3 tickets has one order row and three ticket rows, and a ticket can later change owner without touching the payment.
 - **Idempotency keys:** `idempotency_keys(user_id, key UNIQUE, request_hash, status, response jsonb)` stores the answer to each booking request (HTTP status and body) in the same transaction as the order, so a retry gets exactly that answer.
+- **Audit log:** `audit_log` (Day 28) records sensitive actions in the same transaction as the change. It is append-only (a trigger refuses `UPDATE` and `DELETE`) and has no foreign keys, so records outlive what they name. See [Audit log](#audit-log).
 - **Hot-path indexes:** `orders(user_id, status)`, `orders(expires_at) WHERE status = 'PENDING'` for the hold-expiry sweep (partial, Day 23), `tickets(event_id, checked_in_at)` for the scanner's ticket list and the live counter (Day 23), `tickets(owner_user_id)`, `events(org_id, status)`, `events(status, starts_at, id)` for the public event list. `tickets(order_id)` is served by the unique `(order_id, seq)` index, so it has no separate index.
 
 ## Getting started
@@ -917,6 +977,7 @@ The gate app for volunteers, at `/scan`. It needs a club role with `checkin:scan
 | `SENDGRID_API_KEY` | worker | SendGrid API key (`SG.…`), required when `EMAIL_PROVIDER=sendgrid`; never logged |
 | `SENDGRID_TEMPLATE_TICKET_CONFIRMATION`, `SENDGRID_TEMPLATE_ORDER_EXPIRED`, `SENDGRID_TEMPLATE_REFUND_ISSUED`, `SENDGRID_TEMPLATE_SPONSOR_REPORT`, `SENDGRID_TEMPLATE_ANNOUNCEMENT` | worker | Dynamic template IDs (`d-…`), required with SendGrid; fields under [Email setup](#email-setup) |
 | `PUBLIC_WEB_URL` | worker | The web app's address, for links inside emails (default `http://localhost:3000`) |
+| `METRICS_TOKEN` | api | Bearer token Prometheus sends to `GET /metrics`, at least 32 characters (`openssl rand -hex 24`). Unset: `/metrics` answers 404 |
 | `ADMIN_EMAILS` | api | Comma-separated emails allowed to open the job dashboard (Bull Board) at `/admin/queues`. Empty means nobody. Local `.env` lists the seed organizer |
 | `ANTHROPIC_API_KEY` | api | Anthropic API key (`sk-ant-...`) for the organizer copilot. Optional: without it the copilot answers `503 COPILOT_UNAVAILABLE` and nothing else changes. Server-side only, never logged, never `NEXT_PUBLIC_` |
 | `COPILOT_MODEL` | api | Claude model for the copilot (default `claude-haiku-5-5`) |
@@ -1035,6 +1096,7 @@ The gate app for volunteers, at `/scan`. It needs a club role with `checkin:scan
 | POST | `/api/v1/orders/:orderId/cancel` | Bearer (the order's owner) | `PENDING` → `CANCELLED`: the tickets go back on sale at once. `200 { order }`; `409 ORDER_NOT_PENDING` (with `details.status`) for any other status; `404` for someone else's order |
 | POST | `/api/v1/admin/session` | Bearer, email in `ADMIN_EMAILS` | Sets a 15-minute `fp_admin` cookie (`httpOnly`, `SameSite=Lax`, `Path=/admin`) and returns `204`; `403` for everyone else. The web app's `/dashboard/queues` calls it, then opens the board |
 | GET | `/admin/queues` | `fp_admin` cookie | Bull Board for the `orders` and `inventory` queues: delayed, completed and failed jobs, retry and clean. `401` without the cookie, `403` if the email is no longer in `ADMIN_EMAILS` |
+| GET | `/metrics` | `Bearer <METRICS_TOKEN>` | Prometheus metrics (text format, `Cache-Control: no-store`). `401` with a missing or wrong token; `404` when `METRICS_TOKEN` isn't set. Not counted in its own latency histogram |
 | GET | `/api/v1/health/live` | none | Liveness: `200 { "status": "ok" }` whenever the process can answer. Checks no dependencies |
 | POST | `/api/v1/auth/register` | none | Body `{ email, password (8+ chars, max 72 bytes), name, college?, branch?, graduationYear? }`. `201 { user, accessToken }` and sets the `fp_refresh` cookie. `409 EMAIL_TAKEN` if the email (case-insensitive) exists |
 | POST | `/api/v1/auth/login` | none | Body `{ email, password }`. `200 { user, accessToken }` and a new `fp_refresh` cookie (a new token family). `401 INVALID_CREDENTIALS` for a wrong password or unknown email alike |
@@ -1083,6 +1145,32 @@ Run `pnpm test`. The `packages/db` tests need Postgres running, because constrai
 - `apps/api/test/cors.test.ts`: the web origin gets a preflight with credentials allowed; any other origin gets no CORS headers.
 - `apps/api/test/env.test.ts`: env parsing applies defaults, coerces numbers and lists every invalid variable in one message.
 - `packages/db/test/constraints.test.ts`: Postgres rejects `sold_count` above capacity or below zero and an out-of-range `per_user_limit`, even through raw SQL.
+- `apps/api/test/security.test.ts`:
+  - helmet's headers are on a success and on a 404, with the API's "nothing allowed" policy and no `X-Powered-By`.
+  - The biggest real body (200 scans) gets past the parser, while a 300 KB body is a `413` in the standard error shape.
+  - `/metrics` is 404 without a configured token and 401 with a wrong one. It labels latency by route pattern (never a real ID, and junk URLs share `unmatched`), includes the booking, queue and process metrics, and still answers with Redis down.
+- `apps/api/test/audit.test.ts`:
+  - Adding a member, changing their role and removing them each record the actor, details and request ID.
+  - A refused change (the last owner) records nothing, and publish and close record once each even when publish is pressed twice.
+  - The database refuses to update or delete a record.
+- Audit records are also checked where they are written:
+  - `apps/api/test/copilot.test.ts`: one record per real send, none when queuing failed (that send also returns `503 SEND_UNAVAILABLE` and leaves the draft unsent).
+  - `apps/worker/test/refund.test.ts`: a refund records once with the system as actor, even when the job runs twice, and nothing when Razorpay fails. Every line a job logs carries the request ID that queued it.
+  - `apps/api/test/sponsors.test.ts`: closing an event passes its request ID into the sponsor report jobs.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request. It has two jobs:
+- **`test`:**
+  - Installs with the pnpm store cached by the lockfile.
+  - Runs `pnpm lint`, `pnpm build` (packages first, because the web app type-checks against their compiled types) and `pnpm typecheck`.
+  - Runs `pnpm test` against Postgres 16, Redis 7 and MongoDB 7 service containers (the same images as `infra/docker-compose.yml`).
+  - Runs `pnpm audit --prod --audit-level high`.
+  - Uses throwaway test values for every secret. Tests fake Razorpay, S3, email and the AI model, and generate their own ticket key.
+- **`docker`:** builds the API and worker images (not pushed), with layers cached between runs.
+
+Before the first push, the same steps were run locally in a clean copy of the repo: only the files that would be committed, no `node_modules`, `dist` or `.env`, and fresh service containers. Everything passed: install, lint, build, typecheck, 474 tests and the audit check. The full suite then ran three more times in a row there, and passed every time (474 of 474 each run), so no flaky test turned up.
+
 - `packages/db/test/seed.test.ts`: on an empty database the seed creates exactly the demo rows, and a second run changes nothing; seed users log in with `festpass-dev`; `truncateAll` refuses a non-`_test` database.
 
 ## Performance
@@ -1265,7 +1353,23 @@ For the gate off, start the API with `BOOKING_GATE=off pnpm loadtest:api` and ru
 
 ## Deployment
 
-_Day 29._
+### Docker images (Day 28)
+
+`apps/api/Dockerfile` and `apps/worker/Dockerfile` are multi-stage builds, run from the repo root:
+
+```bash
+docker build -f apps/api/Dockerfile -t festpass-api .
+docker build -f apps/worker/Dockerfile -t festpass-worker .
+```
+
+- **Build stage:** installs the workspace with the exact pnpm version in `packageManager` (`--frozen-lockfile`, store cached between builds) and compiles the app and the packages it imports. Then `pnpm deploy --prod` copies out the app with only its production dependencies and the packages' built `dist/` (each package's `files` field).
+- **Run stage:** `node:22-alpine` with those files only: no compiler, dev dependencies, source or tests. It runs as the `node` user, not root, and gets all configuration from the environment, validated at startup. No `.env` is copied in, because `.dockerignore` is an allow-list.
+- **Checked:**
+  - The API image started against the local databases, `/health/ready` answered `ok` and `/metrics` worked with the token.
+  - The worker image started, ran its scheduled jobs and exited 0 on `SIGTERM` after closing its queues.
+  - Image size on this machine (arm64): about 480 MB for the API. Most of it is Node itself (121 MB) and Prisma's client runtime (72 MB).
+
+Hosting, migrations on deploy and the live URL are Day 29.
 
 ## 30-day progress
 
@@ -1299,7 +1403,7 @@ The project is built in 30 daily slices. Each day ships working, tested code and
 - [x] Day 25 (Mon 23 Nov): Analytics pipelines and dashboards
 - [x] Day 26 (Tue 24 Nov): Sponsor portal, booth scans and reports
 - [x] Day 27 (Wed 25 Nov): AI organizer copilot
-- [ ] Day 28 (Thu 26 Nov): Security, observability and CI
+- [x] Day 28 (Thu 26 Nov): Security, observability and CI
 - [ ] Day 29 (Fri 27 Nov): Deploy
 - [ ] Day 30 (Sat 28 Nov): Ship it and prepare the story
 <!-- TRACKER:END -->
@@ -1595,6 +1699,17 @@ The project is built in 30 daily slices. Each day ships working, tested code and
 **Key decision:** typed, server-checked tools rather than letting the model write queries, because authorization in a prompt is a request, not a rule, and a fixed tool set can't be talked into reading another club's data.
 **Verify:** `pnpm test`; with `ANTHROPIC_API_KEY` in `.env`, run `pnpm dev`, open `/dashboard/copilot` as `organizer@festpass.dev`, and ask the [example questions](#example-questions).
 **Next:** Day 28 adds security hardening, observability and CI.
+
+### Day 28: Security, observability and CI (2026-11-26)
+**Built:**
+- A security pass: helmet headers (a nothing-allowed content policy for the JSON API), an explicit 256 KB body limit, and an append-only `audit_log` written in the same transaction as member changes, publish and close, refunds and copilot sends.
+- Request IDs carried into every queued job and bound to the worker's per-job logger, so one booking can be followed from the API's log lines through the worker's.
+- `GET /metrics` behind a bearer token: HTTP latency by route pattern, booking outcomes (replacing the in-process counters) and queue depth.
+- Multi-stage Dockerfiles for the API and worker, and GitHub Actions running lint, build, typecheck, the full test suite against Postgres, Redis and MongoDB service containers, an audit check and both Docker builds.
+
+**Key decision:** the audit record is written inside the transaction that makes the change, not logged after it. A log line can be lost or written for a change that then rolled back, so it can't prove what happened.
+**Verify:** `pnpm test`; `docker build -f apps/api/Dockerfile -t festpass-api .`; with `METRICS_TOKEN` in `.env` and the API running, `curl -H "Authorization: Bearer $METRICS_TOKEN" localhost:4000/metrics`; the CI run on GitHub after the push.
+**Next:** Day 29 deploys the API, worker and web app.
 
 <!-- BUILD-LOG:END -->
 

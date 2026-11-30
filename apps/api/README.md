@@ -36,7 +36,7 @@ Back to the [project README](../../README.md) · See also the [frontend README](
 | Organizer analytics | `apps/api`, `packages/db`, `packages/mongo` | Done (Day 25) |
 | Sponsors, booth scans and reports | `apps/api`, `apps/worker`, `packages/db`, `packages/mongo` | Done (Day 26) |
 | AI copilot with typed tools | `apps/api`, `apps/worker`, `packages/shared`, `packages/mongo` | Done (Day 27) |
-| Security pass, metrics, Dockerfiles, CI | all | Planned (Day 28) |
+| Security pass, audit log, request IDs in jobs, metrics, Dockerfiles, CI | all | Done (Day 28) |
 
 Only rows marked **Done** exist in the code. The sections below that are marked _Planned_ describe the design being built.
 
@@ -75,6 +75,8 @@ apps/api/
   src/lib/cursor.ts                 Opaque (startsAt, id) cursors for keyset pagination
   src/lib/cache.ts                  cached() (cache-aside with a generation key and one load per key per process), invalidatePublicEvents(), liveStock()
   src/lib/revalidate.ts             revalidateEventPages(slug): tells the web app to rebuild /e/{slug} and / (fire and forget)
+  src/lib/metrics.ts                prom-client registry, the latency histogram and httpMetrics, the queue-depth gauge, metricsEndpoint() (bearer token)
+  src/lib/actor.ts                  actorOf(req): the signed-in user and request ID, for audit records and jobs
   src/lib/storage.ts                S3 client (AWS SDK v3, path-style), presignPost(), headObject(), publicUrl()
   src/middleware/request-logger.ts  pino-http: one request ID per request, X-Request-Id header
   src/middleware/validate.ts        validate({ params, query, body }) with Zod; 400 with field details
@@ -113,6 +115,7 @@ apps/api/
   vitest.config.ts                  Loads .env, forces NODE_ENV=test, silent logs, test database, one test file at a time
   tsconfig.json                     Typecheck config (src, test and scripts)
   tsconfig.build.json               Build config (src only, output to dist/, uses packages' built dist/)
+  Dockerfile                        Two-stage production image: build + pnpm deploy, then node:22-alpine as the node user
 apps/worker/
   src/index.ts           Zod env check, pino logger, `inventory` and `orders` queues with job schedulers (reconcile and sweep,
                          every 60 s) and one worker per queue; closes workers, queues, Prisma and Redis on SIGTERM/SIGINT
@@ -123,6 +126,7 @@ apps/worker/
   src/pdf.ts             buildTicketsPdf() (pdfkit, one A5 page per ticket) and qrPng() (qrcode)
   src/storage.ts         TicketStorage: put() and signedDownloadUrl() on S3
   src/refunds.ts         Razorpay refunds (the worker's only Razorpay code); "already fully refunded" counts as done
+  Dockerfile             Same two-stage build as the API's; no port, exits after the job in progress on SIGTERM
   test/scan-events.test.ts  write-scan-event writes the scan at its original time; malformed payloads are rejected
   test/expiry.test.ts    real BullMQ worker with a 2-second hold, double runs, job vs sweeper race, early job, sweeper
   test/emails.test.ts    PDF, send-tickets once (retry, race, failure), follow-up emails, console preview (fakes for email and storage)
@@ -139,6 +143,7 @@ packages/db/
   src/payments.ts        @festpass/db/payments: recordCapturedPayment() (insert once, lock, transition, re-reserve or refund_pending),
                          markPaymentRefunded(), findPayment(), findPendingRefunds()
   src/order-state.ts     @festpass/db/order-state: ORDER_TRANSITIONS, canTransition(), guarded transition()
+  src/audit.ts           @festpass/db/audit: recordAudit(tx, actor, entry), the AuditAction list
   src/sponsors.ts        @festpass/db/sponsors: findSponsorForReport(), claim/mark/release in sponsor_report_log (5-minute lease)
   src/analytics.ts       @festpass/db/analytics: tierSales(), salesByDay() (date_trunc in India time, generate_series)
   src/inventory.ts       @festpass/db/inventory: reconcileInventory(store) sets inv:{tierId} from Postgres and reports drift
@@ -185,10 +190,12 @@ packages/mongo/
 
 ### Request pipeline (`apps/api/src/app.ts`)
 
+0. **`helmet`** sets the security headers on every response, errors included. The API's content policy is `default-src 'none'; frame-ancestors 'none'` (JSON never loads anything). `/admin/queues` (Bull Board) gets helmet's default policy instead.
 1. **`requestLogger`** (pino-http) gives the request an ID: the incoming `X-Request-Id` if it is 1–64 characters of `[A-Za-z0-9_-]`, otherwise a new UUID. The ID goes into `req.id`, every log line (`req.log`) and the `X-Request-Id` response header. Responses are logged at `warn` for 4xx and `error` for 5xx.
+   **`GET /metrics`** comes next (before the latency histogram, so scrapes don't count themselves), then **`httpMetrics`**, which times every request. The `route` label is the pattern each router was mounted at (`mount()` stores it in `res.locals.mountPath`) plus the matched route's own path, or `unmatched`.
 2. **`cors(env.WEB_ORIGINS)`**: if the request's `Origin` is on the allow-list it is echoed back with `Access-Control-Allow-Credentials: true` (credentials never work with `*`), preflights get a `204` allowing `Content-Type`, `Authorization`, `X-Request-Id` and `Idempotency-Key`, `Idempotent-Replayed`, `Retry-After` and `RateLimit-*` are exposed to the web app, and every response has `Vary: Origin`. Other origins get no CORS headers, so browsers won't let their pages read the response.
 3. **`/api/v1/webhooks`** is mounted next, before any body parser, because its signature check needs the raw bytes (Day 16).
-   **`express.json()`** then parses bodies (100 kB limit).
+   **`express.json({ limit: '256kb' })`** then parses bodies: the largest real one is a 200-scan offline batch (about 220 KB). Bigger is `413`.
    Hot endpoints then run **`rateLimit()`** (Day 14) before validation: a token bucket per IP + email (login), IP (register) or user (booking, presign). Over the limit: `429 RATE_LIMITED` with `Retry-After`; `RateLimit-*` headers on every answer; if Redis is down the request passes (fail open).
 4. **Feature routers** under `/api/v1`. Each feature is `modules/<feature>/{routes,controller,service,repository}.ts`: controllers handle HTTP only, services hold business rules, and repositories are the only code that touches a data store. `validate({ params, query, body })` runs before a controller, reports every invalid field at once and replaces the raw values with the parsed ones.
 5. **`notFound`** turns anything unmatched into a `NotFoundError`.
@@ -288,6 +295,22 @@ packages/mongo/
 - **CORS on storage:** the browser talks to storage directly, so `storage:init` also sets bucket CORS for `WEB_ORIGINS` (POST, GET). The API's own CORS doesn't apply there.
 - **Not yet:** replaced banners are not deleted from storage, and the content type is the uploader's declaration (not sniffed from the bytes).
 
+### Audit log (`packages/db/src/audit.ts`)
+
+- `recordAudit(tx, actor, entry)` inserts one `audit_log` row with the transaction the caller is already in:
+  - `addMember` and `changeMembership` (`modules/orgs/repository.ts`).
+  - `transitionStatus` for publish and close (`modules/events/repository.ts`, now a transaction: the guarded update, then the record only if it matched).
+  - `markPaymentRefunded` (`packages/db/src/payments.ts`; the actor is the system, and the org and amount come from the same `UPDATE ... RETURNING`).
+- The copilot's `sendDraft` writes its record after queuing the email, because the draft lives in MongoDB.
+- Controllers pass `actorOf(req)` (`{ userId, requestId }`). The migration's trigger makes the table append-only, and it has no foreign keys on purpose.
+
+### Metrics (`src/lib/metrics.ts`, `src/modules/orders/stats.ts`)
+
+- The registry is the module's own, not prom-client's global one, so test files that build several apps never register a metric twice.
+- `collectDefaultMetrics` adds process and Node metrics.
+- `festpass_booking_outcomes_total{outcome}` and `festpass_booking_gate_total{event}` replace the old in-process counters; `bookingCounts()` reads them as numbers for tests.
+- The queue gauge's `collect()` calls `getJobCounts` on every queue in `lib/queues.ts`, within 1 s. If Redis doesn't answer in time, that scrape skips the gauge.
+
 ### Health and shutdown
 
 - **Liveness** (`/health/live`) answers whenever the process can serve HTTP, and checks nothing else, so a database outage never makes the platform restart a healthy API process.
@@ -386,11 +409,14 @@ Done (Days 17 and 19).
 - Webhooks are verified before anything is parsed or acted on.
 - Money is integer paise, times are UTC `timestamptz`, IDs are UUIDs.
 - Every request body, query and route param is validated with a Zod schema from `packages/shared`.
+- Sensitive actions are recorded in `audit_log` in the same transaction as the change; the table is append-only.
+- Every job carries the `requestId` of the request that caused it; the worker logs it on every line of the job.
 
 ## API endpoints
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
+| GET | `/metrics` | `Bearer <METRICS_TOKEN>` | Prometheus metrics; `401` wrong token, `404` when `METRICS_TOKEN` is unset |
 | POST | `/api/v1/auth/register` | none | `201 { user, accessToken }` + `fp_refresh` cookie; `409 EMAIL_TAKEN` |
 | POST | `/api/v1/auth/login` | none | `200 { user, accessToken }` + cookie; `401 INVALID_CREDENTIALS` |
 | POST | `/api/v1/auth/refresh` | cookie | Rotates the cookie, `200 { user, accessToken }`; `401 INVALID_REFRESH_TOKEN` or `REFRESH_TOKEN_REUSED` |
@@ -450,7 +476,17 @@ pnpm dev                               # API on :4000, worker, web
 pnpm --filter @festpass/api dev        # only the API
 pnpm --filter @festpass/worker dev     # only the worker
 pnpm --filter @festpass/api test       # API tests
+docker build -f apps/api/Dockerfile -t festpass-api .        # production image (from the repo root)
+docker build -f apps/worker/Dockerfile -t festpass-worker .  # worker image
 ```
+
+**Docker images:** `apps/api/Dockerfile` and `apps/worker/Dockerfile` build in two stages:
+1. Install the workspace, build the app and its packages, and `pnpm deploy --prod --ignore-scripts` the app (production dependencies plus each package's `dist/`, chosen by its `files` field). The skipped install scripts are `prisma generate`, whose output is already compiled into `packages/db/dist`, and bcrypt's, which loads a prebuilt binary at runtime.
+2. Copy only that into `node:22-alpine` and run as the `node` user.
+
+`.dockerignore` is an allow-list, so `.env` and anything else not listed never reach the build.
+
+**CI:** `.github/workflows/ci.yml` runs install (with a cached store), lint, build, typecheck, the tests against Postgres, Redis and MongoDB service containers, `pnpm audit --prod --audit-level high`, and both Docker builds, on every push to `main` and every pull request.
 
 Tests use Vitest and Supertest against `createApp()`, without opening a port. `test/events.test.ts` covers the organizer flow, every tier rule, the price and capacity lock after a sale, publish rules and transitions, draft visibility and cursor pagination (every event exactly once, even with an insert between pages). `test/orgs.test.ts` drives every role × action through the real permission middleware, checks 404 for non-members, the member endpoints and the last-owner rule (including a concurrent race on the repository). `test/auth.test.ts` runs the full auth flow against the test database (truncated before each test): register, duplicate email, generic login error, `/me` with missing/expired/forged tokens, rotation, reuse revoking the family, and logout. `test/errors.test.ts` covers validation (400 with field details and the request ID), the 404 shape, invalid JSON, `AppError` rendering, hidden 500 details and request-ID reuse. `test/health.test.ts` injects fake checks to prove readiness returns 503 when a dependency fails or hangs. `test/uploads.test.ts` spies on the S3 client's `send` (no storage server needed): the presigned policy holds the size range and content type, bad types are 400, non-members 404, scanners 403, and a PATCH with a missing, oversized, non-image or foreign key is rejected. `test/orders.test.ts` runs every booking test with Redis working, failing and hanging (mocked on `gateRedis`), and checks compensation, missing keys and reconciliation against real Redis (database 15, flushed before each test). `test/checkins.test.ts` connects to the `festpass_test` MongoDB database and covers one-and-a-duplicate, ten parallel scans, rejected QRs, the time-series collection and copied fields, a failing Mongo write, and batch ordering. `test/webhooks.test.ts` signs bodies with the test secret and covers bad signatures, 5 deliveries (sequential and parallel), a failed enqueue, late payments and refunds. `test/payments.test.ts` replaces `paymentGateway.createOrder` with a fake and covers ownership, expiry, status, reuse of the Razorpay order (sequential and parallel) and provider errors. `test/rate-limit.test.ts` builds apps with tiny limits (`createApp({ rateLimits })`) and checks bursts, refill, headers, parallel requests, keys and fail-open against real Redis; every other suite runs with limits too high to hit. `test/admin.test.ts` covers who gets the admin cookie and what Bull Board accepts. `apps/worker/test/expiry.test.ts` runs a real BullMQ worker against the test database. `test/env.test.ts` covers env parsing. Database tests run against `DATABASE_URL_TEST`, which Vitest migrates automatically. `packages/db/test/constraints.test.ts` proves Postgres rejects an oversold tier even through raw SQL, and `packages/db/test/seed.test.ts` proves the seed is idempotent; both read `DATABASE_URL` from the root `.env`.
 
@@ -487,3 +523,9 @@ See the full table in the [project README](../../README.md#environment-variables
 - **Day 23:** cache-aside for `GET /events/:slug` and `GET /events` (`lib/cache.ts`) with generation-based invalidation, a shared load per key and live stock from `inv:*`; `compression` and `Cache-Control`; `pnpm perf:seed` and `pnpm perf:explain`; `tickets.event_id` with a two-column foreign key, `tickets(event_id, checked_in_at)` and a partial index for the sweeper.
 - **Day 22:** waiting room: `POST /events/:eventId/queue/join`, `GET /queue/status`, the `admit-waiting-rooms` job, admission tokens checked in `createOrder`, user rooms and `queue:admitted`; `ADMISSION_TOKEN_SECRET` and `RATE_LIMIT_QUEUE_JOIN`; fixed the console email provider crashing on `order-expired` and `refund-issued` previews.
 - **Day 21:** Socket.IO with `@socket.io/redis-adapter`, handshake auth, public and staff rooms, a per-event throttle with its claim in Redis, availability announced from booking, cancel, late payment and the worker's expiry and sweep; scans sent to the staff room; `GET /events/:eventId/checkins/summary`; shutdown closes sockets first.
+- **Day 28:** security and operations:
+  - Security: helmet (a nothing-allowed content policy for the API, the default one for Bull Board) and a 256 KB JSON limit.
+  - Audit log: `audit_log` (append-only by trigger, no foreign keys) and `@festpass/db/audit` `recordAudit()`, written in the same transaction for member changes, publish and close, and refunds, and after queuing for copilot sends.
+  - Request IDs: passed into sponsor-report and announcement jobs too, and bound to the worker's per-job logger.
+  - Metrics: `GET /metrics` (prom-client, `METRICS_TOKEN`) with route-pattern latency, booking outcome and gate counters (replacing `bookingStats`) and queue depth.
+  - Delivery: multi-stage Dockerfiles with `pnpm deploy`, a `files` field in each package, `.dockerignore`, and GitHub Actions CI.
